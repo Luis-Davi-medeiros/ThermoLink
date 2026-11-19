@@ -297,55 +297,123 @@
                     </div>
                 </div>
 
-                <div class="chart-legend-custom">
-                    <div class="legend-row">
-                        <span class="legend-color legend-c1"></span>
-                        <span>Canal 1 - Superior</span>
+                <!-- LEGENDA INTEGRADA: CURVAS + MARCADORES DE CALDAS & PICOS -->
+                <div class="chart-legend-custom" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
+                    <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+                        <div class="legend-row">
+                            <span class="legend-color legend-c1"></span>
+                            <span>Canal 1 (Superior °C)</span>
+                        </div>
+                        <div class="legend-row">
+                            <span class="legend-color legend-c2"></span>
+                            <span>Canal 2 (Inferior °C)</span>
+                        </div>
+                        <div class="legend-row" style="display: inline-flex; align-items: center; gap: 5px;">
+                            <span style="width: 10px; height: 10px; background: #f97316; border-radius: 50%; display: inline-block;"></span>
+                            <span style="color: #fdba74; font-weight: 700;">Caldas (Mínimos Locais)</span>
+                        </div>
+                        <div class="legend-row" style="display: inline-flex; align-items: center; gap: 5px;">
+                            <span style="width: 10px; height: 10px; background: #ef4444; border-radius: 50%; display: inline-block;"></span>
+                            <span style="color: #fca5a5; font-weight: 700;">Picos Térmicos (Máximos)</span>
+                        </div>
                     </div>
-                    <div class="legend-row">
-                        <span class="legend-color legend-c2"></span>
-                        <span>Canal 2 - Inferior</span>
-                    </div>
+                    <span id="userChartReadoutBadge" style="font-size: 11px; font-family: 'JetBrains Mono', monospace; color: #94a3b8; background: rgba(0,0,0,0.3); padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08);">
+                        Toque no ponto para inspecionar
+                    </span>
                 </div>
             </div>
 
-            <!-- TABELA DE REGISTROS COM EXPANSÃO RÁPIDA -->
-            <div class="card-dark table-accordion-card">
-                <div class="table-header-with-filter">
-                    <div class="table-title-group" onclick="toggleTabelaAnalise()" style="cursor: pointer; display: flex; align-items: center; gap: 8px;">
-                        <i class="fa-solid fa-list-check text-orange"></i>
-                        <span style="font-weight: 700; font-size: 13px; color: #fff;">Registros de Leituras</span>
-                        <i class="fa-solid fa-chevron-down table-toggle-chevron" id="anTableChevron" style="font-size: 11px; color: var(--text-muted); transition: transform 0.2s;"></i>
+            <!-- =========================================================================
+                 TABELA DE CALDAS IDENTIFICADAS (FICHA DE CONTROLE DE QUEIMA)
+                 Substitui a antiga lista de leituras cruas pela ficha operacional inteligente
+            ========================================================================== -->
+            <div class="card-dark table-accordion-card" style="margin-top: 16px;">
+                <div class="table-header-with-filter" style="flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; border-bottom: 1px solid rgba(255,255,255,0.07); padding-bottom: 12px;">
+                    <div>
+                        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                            <i class="fa-solid fa-fire-burner text-orange" style="font-size: 16px;"></i>
+                            <h3 style="font-weight: 800; font-size: 14.5px; color: #fff; margin: 0;">Tabela de Caldas Identificadas (Ficha de Controle de Queima)</h3>
+                        </div>
+                        <p style="margin: 3px 0 0; font-size: 11.5px; color: var(--text-muted);">
+                            Cada registro corresponde a um ciclo de queima confirmado pelo algoritmo com base na telemetria real.
+                        </p>
                     </div>
 
-                    <div class="table-limit-filter">
-                        <span>Exibir:</span>
-                        <select id="tableRowLimitSelect" onchange="trocarLimiteTabela(this.value)">
-                            <option value="25">25 linhas</option>
-                            <option value="50">50 linhas</option>
-                            <option value="100">100 linhas</option>
-                            <option value="all">Todas</option>
-                        </select>
+                    <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                        <button type="button" class="btn-primary-admin" onclick="abrirModalAdicionarCaldaUsuario()" style="background: rgba(244,123,32,0.18); color: #fdba74; border: 1px solid rgba(244,123,32,0.4); font-size: 11.5px; padding: 6px 12px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                            <i class="fa-solid fa-plus"></i> Adicionar Calda Manual
+                        </button>
+                        <button type="button" class="btn-primary-admin" onclick="restaurarDeteccaoCaldasUsuario()" style="background: rgba(148,163,184,0.15); color: #cbd5e1; border: 1px solid rgba(255,255,255,0.15); font-size: 11.5px; padding: 6px 12px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                            <i class="fa-solid fa-rotate-left"></i> Restaurar Detecção
+                        </button>
                     </div>
                 </div>
 
-                <div id="anTableScrollWrapper" class="table-scroll-wrapper" style="max-height: 260px; margin-top: 10px;">
-                    <table class="data-table">
+                <!-- TABELA PRINCIPAL DE CALDAS -->
+                <div id="userCaldasTableWrapper" class="table-scroll-wrapper" style="max-height: 440px; overflow-x: auto; margin-top: 12px;">
+                    <table class="data-table" style="width: 100%; font-size: 12px; text-align: left; min-width: 680px;">
                         <thead>
                             <tr>
-                                <th>Horário</th>
-                                <th>Canal 1</th>
-                                <th>Canal 2</th>
-                                <th>ΔT</th>
+                                <th style="width: 65px;">Calda</th>
+                                <th>Horário Calda</th>
+                                <th>Data</th>
+                                <th>Temp. Mínimo</th>
+                                <th>Horário Pico</th>
+                                <th>Temp. Máxima</th>
+                                <th>Intervalo entre Caldas</th>
+                                <th>Subida / Descida</th>
+                                <th>Confiança</th>
+                                <th style="text-align: center; width: 110px;">Ações (Revisão)</th>
                             </tr>
                         </thead>
-                        <tbody id="anTableBody">
+                        <tbody id="userCaldasTableBody">
                             <tr>
-                                <td colspan="4" class="table-empty-msg">Carregando dados...</td>
+                                <td colspan="10" class="table-empty-msg" style="text-align: center; padding: 24px; color: var(--text-muted);">
+                                    <i class="fa-solid fa-spinner fa-spin" style="margin-right: 6px; color: var(--orange);"></i> Calculando caldas térmicas da queima...
+                                </td>
                             </tr>
                         </tbody>
                     </table>
                 </div>
+
+                <!-- AUDITORIA DETALHADA RETRÁTIL DAS LEITURAS BRUTAS (OPCIONAL) -->
+                <details style="margin-top: 14px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.06);">
+                    <summary style="cursor: pointer; font-size: 12px; color: #94a3b8; font-weight: 600; display: flex; align-items: center; justify-content: space-between;">
+                        <span><i class="fa-solid fa-database" style="color: #38bdf8; margin-right: 6px;"></i> Auditoria Detalhada de Leituras Individuais (Visualizar 25, 50, 100 linhas)</span>
+                        <div style="display: flex; align-items: center; gap: 8px;">
+                            <span id="userRawCountBadge" style="font-size: 11px; color: #fdba74;">-- leituras</span>
+                            <i class="fa-solid fa-chevron-down" style="font-size: 10px;"></i>
+                        </div>
+                    </summary>
+                    <div style="margin-top: 10px;">
+                        <div class="table-limit-filter" style="margin-bottom: 8px; display: flex; align-items: center; gap: 6px; justify-content: flex-end;">
+                            <span style="font-size: 11.5px; color: var(--text-muted);">Exibir:</span>
+                            <select id="tableRowLimitSelect" onchange="trocarLimiteTabela(this.value)" style="background: #071b2b; color: white; border: 1px solid rgba(255,255,255,0.15); border-radius: 4px; padding: 3px 8px; font-size: 11.5px;">
+                                <option value="25">25 linhas</option>
+                                <option value="50">50 linhas</option>
+                                <option value="100">100 linhas</option>
+                                <option value="all">Todas</option>
+                            </select>
+                        </div>
+                        <div class="table-scroll-wrapper" style="max-height: 220px; overflow-y: auto;">
+                            <table class="data-table" style="font-size: 11.5px;">
+                                <thead>
+                                    <tr>
+                                        <th>Horário</th>
+                                        <th>Canal 1</th>
+                                        <th>Canal 2</th>
+                                        <th>ΔT</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="anTableBody">
+                                    <tr>
+                                        <td colspan="4" class="table-empty-msg">Carregando dados...</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </details>
             </div>
 
         </section>
@@ -831,7 +899,57 @@
     </div>
 </div>
 
+
+<!-- ========================================================
+     MODAL DE EDIÇÃO / ADIÇÃO MANUAL DE CALDA (VISÃO DO USUÁRIO)
+========================================================= -->
+<div id="modalEditarCaldaUsuario" class="modal-overlay hidden" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.75); display: none; align-items: center; justify-content: center; z-index: 99999; backdrop-filter: blur(4px);">
+    <div style="background: #091a2a; border: 1px solid rgba(244,123,32,0.35); border-radius: 14px; max-width: 460px; width: 92%; padding: 22px; box-shadow: 0 16px 40px rgba(0,0,0,0.6); color: #fff;">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 10px;">
+            <h3 style="margin: 0; font-size: 16px; font-weight: 800; color: #fff;" id="modalCaldaUserTitulo">
+                <i class="fa-solid fa-fire-burner text-orange"></i> Ajustar Calda
+            </h3>
+            <button type="button" onclick="fecharModalCaldaUsuario()" style="background: none; border: none; color: #94a3b8; font-size: 18px; cursor: pointer;">
+                <i class="fa-solid fa-xmark"></i>
+            </button>
+        </div>
+
+        <input type="hidden" id="modalCaldaUserIndex">
+
+        <div style="display: flex; flex-direction: column; gap: 12px;">
+            <div>
+                <label style="display: block; font-size: 11.5px; font-weight: 700; color: #cbd5e1; margin-bottom: 5px;">Data da Calda (DD/MM/AAAA):</label>
+                <input type="date" id="modalCaldaUserData" style="width: 100%; background: #05121e; border: 1px solid rgba(255,255,255,0.15); color: white; padding: 8px 12px; border-radius: 6px; font-size: 13px;">
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+                <div>
+                    <label style="display: block; font-size: 11.5px; font-weight: 700; color: #cbd5e1; margin-bottom: 5px;">Horário Estimado (HH:mm):</label>
+                    <input type="time" id="modalCaldaUserHora" style="width: 100%; background: #05121e; border: 1px solid rgba(255,255,255,0.15); color: white; padding: 8px 12px; border-radius: 6px; font-size: 13px;">
+                </div>
+                <div>
+                    <label style="display: block; font-size: 11.5px; font-weight: 700; color: #cbd5e1; margin-bottom: 5px;">Temp. Mínimo (°C):</label>
+                    <input type="number" id="modalCaldaUserTemp" style="width: 100%; background: #05121e; border: 1px solid rgba(255,255,255,0.15); color: white; padding: 8px 12px; border-radius: 6px; font-size: 13px;" placeholder="Ex: 400">
+                </div>
+            </div>
+
+            <div>
+                <label style="display: block; font-size: 11.5px; font-weight: 700; color: #cbd5e1; margin-bottom: 5px;">Observações da Queima:</label>
+                <input type="text" id="modalCaldaUserObs" style="width: 100%; background: #05121e; border: 1px solid rgba(255,255,255,0.15); color: white; padding: 8px 12px; border-radius: 6px; font-size: 13px;" placeholder="Ex: Adicionado lenha de eucalipto grossa">
+            </div>
+        </div>
+
+        <div style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 14px;">
+            <button type="button" class="btn-hist-refresh" onclick="fecharModalCaldaUsuario()" style="padding: 7px 14px; font-size: 12px; border-radius: 6px; background: rgba(255,255,255,0.08); color: #cbd5e1; border: 1px solid rgba(255,255,255,0.15); cursor: pointer;">Cancelar</button>
+            <button type="button" class="btn-primary-admin" onclick="salvarAjusteCaldaUsuario()" style="background: linear-gradient(135deg, #f47b20, #ea580c); color: white; border: none; padding: 7px 16px; border-radius: 6px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                <i class="fa-solid fa-check"></i> Salvar Calda
+            </button>
+        </div>
+    </div>
+</div>
+
 <!-- Scripts da Aplicação -->
+<script src="admin-caldas-engine.js"></script>
 <script src="app.js"></script>
 <script src="push-notifications.js"></script>
 

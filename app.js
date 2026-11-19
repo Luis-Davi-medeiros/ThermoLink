@@ -1171,6 +1171,9 @@ function limparEstatisticasAnalise() {
 function atualizarPainelAnalise(rows) {
     if (!rows.length) {
         limparEstatisticasAnalise();
+        if ($("userCaldasTableBody")) {
+            $("userCaldasTableBody").innerHTML = `<tr><td colspan="10" class="table-empty-msg" style="text-align: center; padding: 24px; color: var(--text-muted);"><i class="fa-solid fa-circle-info" style="color: #38bdf8; margin-right: 6px;"></i> Nenhuma leitura disponível para análise de caldas.</td></tr>`;
+        }
         return;
     }
 
@@ -1189,7 +1192,30 @@ function atualizarPainelAnalise(rows) {
         if ($("anChartSub")) $("anChartSub").textContent = `Curva detalhada de ${rows.length} leituras`;
     }
 
+    // Processamento do motor de caldas térmicas (CaldasEngine)
+    if (window.CaldasEngine && typeof window.CaldasEngine.detectarCaldas === "function") {
+        try {
+            state.currentCaldasAnalise = window.CaldasEngine.detectarCaldas(rows, {
+                canal: (state.analysisChannelFilter === "c2") ? "canal_2" : "canal_1",
+                janelaSuavizacao: 5,
+                minDeltaT: 7.0,
+                minSeparacaoMinutos: 20
+            });
+        } catch (e) {
+            console.error("[CaldasEngine] Erro ao detectar caldas:", e);
+            state.currentCaldasAnalise = null;
+        }
+    } else {
+        state.currentCaldasAnalise = null;
+    }
+
+    // Renderiza a Ficha de Controle de Queima com as caldas detectadas
+    renderTabelaCaldasUsuario(state.currentCaldasAnalise);
+
+    // Renderiza a tabela recolhível de auditoria de leituras
     renderTabelaAnalise(rows);
+
+    // Renderiza o gráfico com as curvas e os marcadores de caldas e picos
     renderGraficoAnalise(rows);
 }
 
@@ -1218,6 +1244,10 @@ function renderTabelaAnalise(rows) {
 
     if (state.analysisTableRowLimit !== "all") {
         exibicao = exibicao.slice(0, state.analysisTableRowLimit);
+    }
+
+    if ($("userRawCountBadge")) {
+        $("userRawCountBadge").textContent = `${rows.length} leituras`;
     }
 
     tbody.innerHTML = exibicao.map((r, i) => {
@@ -1253,7 +1283,7 @@ function renderGraficoAnalise(rows) {
     }
 
     const labels = rows.map(r => {
-        const d = new Date(r.created_at);
+        const d = new Date(r.created_at || r.data_hora);
         return d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
     });
 
@@ -1272,8 +1302,56 @@ function renderGraficoAnalise(rows) {
 
     const datasets = [];
 
+    // Mapeamento dos marcadores de Caldas (Mínimos Locais) e Picos (Máximos)
+    const caldasData = new Array(rows.length).fill(null);
+    const caldasMeta = new Array(rows.length).fill(null);
+    const picosData = new Array(rows.length).fill(null);
+    const picosMeta = new Array(rows.length).fill(null);
+
+    const analise = state.currentCaldasAnalise;
+    if (analise && analise.caldas && analise.caldas.length > 0) {
+        const rowTimestamps = rows.map(r => new Date(r.created_at || r.data_hora).getTime());
+
+        analise.caldas.forEach(c => {
+            // Ponto de Mínimo Local (Calda de lenha)
+            if (c.timestampCalda) {
+                let idxMin = -1;
+                let menorDiff = Infinity;
+                for (let i = 0; i < rowTimestamps.length; i++) {
+                    const diff = Math.abs(rowTimestamps[i] - c.timestampCalda);
+                    if (diff < menorDiff) {
+                        menorDiff = diff;
+                        idxMin = i;
+                    }
+                }
+                if (idxMin !== -1 && menorDiff <= 20 * 60 * 1000) {
+                    caldasData[idxMin] = c.tempMinimo;
+                    caldasMeta[idxMin] = c;
+                }
+            }
+
+            // Ponto de Máximo Local (Pico térmico do ciclo)
+            if (c.timestampPico && c.tempMaxima) {
+                let idxPico = -1;
+                let menorDiff = Infinity;
+                for (let i = 0; i < rowTimestamps.length; i++) {
+                    const diff = Math.abs(rowTimestamps[i] - c.timestampPico);
+                    if (diff < menorDiff) {
+                        menorDiff = diff;
+                        idxPico = i;
+                    }
+                }
+                if (idxPico !== -1 && menorDiff <= 20 * 60 * 1000) {
+                    picosData[idxPico] = c.tempMaxima;
+                    picosMeta[idxPico] = c;
+                }
+            }
+        });
+    }
+
     if (state.analysisChannelFilter === "all" || state.analysisChannelFilter === "c1") {
         datasets.push({
+            id: "canal_1",
             label: "Canal 1 (Superior)",
             data: c1Data,
             borderColor: "#f47b20",
@@ -1282,12 +1360,14 @@ function renderGraficoAnalise(rows) {
             pointRadius: 0,
             pointHoverRadius: 5,
             tension: 0.3,
-            fill: true
+            fill: true,
+            order: 3
         });
     }
 
     if (state.analysisChannelFilter === "all" || state.analysisChannelFilter === "c2") {
         datasets.push({
+            id: "canal_2",
             label: "Canal 2 (Inferior)",
             data: c2Data,
             borderColor: "#5ba6d5",
@@ -1296,7 +1376,40 @@ function renderGraficoAnalise(rows) {
             pointRadius: 0,
             pointHoverRadius: 5,
             tension: 0.3,
-            fill: true
+            fill: true,
+            order: 4
+        });
+    }
+
+    // Dataset com marcadores visuais de Caldas (Círculo Laranja com borda branca)
+    if (analise && analise.caldas && analise.caldas.length > 0) {
+        datasets.push({
+            id: "dataset-caldas",
+            label: "Caldas (Mínimos Locais)",
+            data: caldasData,
+            borderColor: "#ffffff",
+            backgroundColor: "#f97316",
+            borderWidth: 2.2,
+            pointRadius: 6,
+            pointHoverRadius: 9,
+            pointStyle: "circle",
+            showLine: false,
+            order: 1
+        });
+
+        // Dataset com marcadores visuais de Picos (Triângulo Vermelho com borda branca)
+        datasets.push({
+            id: "dataset-picos",
+            label: "Picos Térmicos (Máximos)",
+            data: picosData,
+            borderColor: "#ffffff",
+            backgroundColor: "#ef4444",
+            borderWidth: 2,
+            pointRadius: 6.5,
+            pointHoverRadius: 9.5,
+            pointStyle: "triangle",
+            showLine: false,
+            order: 2
         });
     }
 
@@ -1306,7 +1419,7 @@ function renderGraficoAnalise(rows) {
         options: {
             responsive: true,
             maintainAspectRatio: false,
-            interaction: { mode: "index", intersect: false },
+            interaction: { mode: "nearest", intersect: false },
             onClick: (evt, elements) => {
                 if (elements.length > 0) {
                     const idx = elements[0].index;
@@ -1323,7 +1436,23 @@ function renderGraficoAnalise(rows) {
                     padding: 10,
                     cornerRadius: 8,
                     callbacks: {
-                        label: (ctx) => `${ctx.dataset.label}: ${ctx.parsed.y !== null ? ctx.parsed.y.toFixed(1) + " °C" : "--"}`
+                        label: (ctx) => {
+                            if (ctx.dataset.id === "dataset-caldas") {
+                                const c = caldasMeta[ctx.dataIndex];
+                                if (c) {
+                                    return `🔥 ${c.numeroTexto} Calda • Mínimo: ${c.tempMinimo} °C (${c.horarioCalda}) | Pico: ${c.horarioPico} (${c.tempMaxima} °C) | Int: ${c.intervaloEntreCaldasTexto}`;
+                                }
+                                return `🔥 Calda: ${ctx.parsed.y} °C`;
+                            }
+                            if (ctx.dataset.id === "dataset-picos") {
+                                const c = picosMeta[ctx.dataIndex];
+                                if (c) {
+                                    return `🔺 Pico da ${c.numeroTexto} Calda: ${c.tempMaxima} °C (${c.horarioPico}) | Subida: ${c.tempoSubidaTexto}`;
+                                }
+                                return `🔺 Pico: ${ctx.parsed.y} °C`;
+                            }
+                            return `${ctx.dataset.label}: ${ctx.parsed.y !== null ? ctx.parsed.y.toFixed(1) + " °C" : "--"}`;
+                        }
                     },
                     external: (context) => {
                         const tooltip = context.tooltip;
@@ -1332,6 +1461,22 @@ function renderGraficoAnalise(rows) {
                         const item = rows[idx];
                         if (item) {
                             atualizarInspectorAnalise(item);
+                        }
+                        const badge = $("userChartReadoutBadge");
+                        if (badge) {
+                            if (caldasMeta[idx]) {
+                                const c = caldasMeta[idx];
+                                badge.innerHTML = `🔥 <b>${c.numeroTexto} Calda</b> (${c.horarioCalda} - <b>${c.tempMinimo}°C</b>) • Pico: <b>${c.tempMaxima}°C</b> (${c.horarioPico}) • Int: <b>${c.intervaloEntreCaldasTexto}</b>`;
+                            } else if (picosMeta[idx]) {
+                                const c = picosMeta[idx];
+                                badge.innerHTML = `🔺 <b>Pico ${c.numeroTexto} Calda</b> (${c.horarioPico} - <b>${c.tempMaxima}°C</b>) • Subida: <b>${c.tempoSubidaTexto}</b>`;
+                            } else if (item) {
+                                const d = new Date(item.created_at || item.data_hora);
+                                const h = d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+                                const c1 = numVal(item.canal_1);
+                                const c2 = numVal(item.canal_2);
+                                badge.innerHTML = `⏰ ${h} • C1: <b>${c1 !== null ? Math.round(c1) + '°C' : '--'}</b> | C2: <b>${c2 !== null ? Math.round(c2) + '°C' : '--'}</b>`;
+                            }
                         }
                     }
                 },
@@ -1356,9 +1501,6 @@ function renderGraficoAnalise(rows) {
     // Inicializa inspector com a leitura mais recente
     atualizarInspectorAnalise(rows[rows.length - 1]);
 
-    // Toque no gráfico em pé abre imediatamente o modo horizontal de lado
-    canvas.onclick = () => abrirGraficoLandscape();
-
     // Habilita gestos fluidos multi-touch (pinch-zoom + pan)
     habilitarGestosGrafico("analysisChartCanvas", () => state.analysisChart, () => state.currentAnalysisFilteredHistory, false);
 
@@ -1368,6 +1510,259 @@ function renderGraficoAnalise(rows) {
 }
 
 // ==========================================================================
+
+// ==============================================================================
+// 5.0 GERENCIAMENTO DA FICHA DE CONTROLE DE QUEIMA (CALDAS) - VISÃO DO USUÁRIO
+// ==============================================================================
+
+function renderTabelaCaldasUsuario(analise) {
+    const tbody = $("userCaldasTableBody");
+    if (!tbody) return;
+
+    if (!analise || !analise.sucesso || !analise.caldas || analise.caldas.length === 0) {
+        tbody.innerHTML = `
+            <tr>
+                <td colspan="10" class="table-empty-msg" style="text-align: center; padding: 24px; color: #94a3b8;">
+                    <i class="fa-solid fa-circle-info" style="color: #38bdf8; margin-right: 6px;"></i>
+                    Nenhuma calda identificada automaticamente no período analisado.
+                </td>
+            </tr>
+        `;
+        return;
+    }
+
+    tbody.innerHTML = analise.caldas.map((c, idx) => {
+        let confStyle = "background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35);";
+        if (c.confianca === "Média confiança") {
+            confStyle = "background: rgba(249, 115, 22, 0.2); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.35);";
+        } else if (c.confianca === "Baixa confiança") {
+            confStyle = "background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35);";
+        }
+
+        const revisadoBadge = c.revisado ? '<span style="font-size:10px; color:#34d399; margin-left:4px; font-weight:700;" title="Validado pelo Queimador">✓ Revisado</span>' : '';
+
+        return `
+            <tr style="border-bottom: 1px solid rgba(255,255,255,0.06);">
+                <td>
+                    <strong style="color: #ffffff; font-size: 13px;">${escapeHtml(c.numeroTexto)}</strong>
+                    ${revisadoBadge}
+                </td>
+                <td style="font-family: 'JetBrains Mono', monospace; font-weight: 700; color: #f8fafc;">
+                    ${escapeHtml(c.horarioCalda)}
+                </td>
+                <td style="color: #cbd5e1; font-size: 12px;">
+                    ${escapeHtml(c.data)}
+                </td>
+                <td>
+                    <b style="color: #fb923c; font-size: 13px;">${c.tempMinimo} °C</b>
+                </td>
+                <td style="font-family: 'JetBrains Mono', monospace; color: #cbd5e1;">
+                    ${c.horarioPico || "—"}
+                </td>
+                <td>
+                    <b style="color: #ef4444; font-size: 13px;">${c.tempMaxima ? c.tempMaxima + " °C" : "—"}</b>
+                </td>
+                <td style="font-weight: 700; color: #38bdf8;">
+                    ${escapeHtml(c.intervaloEntreCaldasTexto)}
+                </td>
+                <td style="font-size: 11.5px; color: #94a3b8;">
+                    Subida: ${escapeHtml(c.tempoSubidaTexto)} | Desc: ${escapeHtml(c.tempoDescidaTexto)}
+                </td>
+                <td>
+                    <span style="font-size: 10px; padding: 2px 7px; border-radius: 4px; display: inline-block; ${confStyle}" title="${escapeHtml(c.confiancaMotivo || '')}">
+                        ${escapeHtml(c.confianca)}
+                    </span>
+                </td>
+                <td style="text-align: center;">
+                    <div style="display: inline-flex; gap: 4px; align-items: center; justify-content: center;">
+                        <button type="button" onclick="confirmarCaldaUsuario(${idx})" title="Confirmar Calda" style="padding: 4px 7px; font-size: 11px; border-radius: 4px; background: rgba(16,185,129,0.2); color: #34d399; border: 1px solid rgba(16,185,129,0.35); cursor: pointer;">
+                            <i class="fa-solid fa-check"></i>
+                        </button>
+                        <button type="button" onclick="abrirModalAjustarCaldaUsuario(${idx})" title="Ajustar Horário/Temp" style="padding: 4px 7px; font-size: 11px; border-radius: 4px; background: rgba(56,189,248,0.2); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); cursor: pointer;">
+                            <i class="fa-solid fa-pen"></i>
+                        </button>
+                        <button type="button" onclick="descartarCaldaUsuario(${idx})" title="Descartar Falso Positivo" style="padding: 4px 7px; font-size: 11px; border-radius: 4px; background: rgba(239,68,68,0.2); color: #f87171; border: 1px solid rgba(239,68,68,0.35); cursor: pointer;">
+                            <i class="fa-solid fa-trash-can"></i>
+                        </button>
+                    </div>
+                </td>
+            </tr>
+        `;
+    }).join("");
+}
+
+function recalcularCaldasUsuario(analise) {
+    if (!analise || !analise.caldas) return;
+    analise.caldas.sort((a, b) => a.timestampCalda - b.timestampCalda);
+
+    for (let i = 0; i < analise.caldas.length; i++) {
+        const item = analise.caldas[i];
+        item.numeroSequencial = i + 1;
+        item.numeroTexto = `${i + 1}ª`;
+
+        if (i === 0) {
+            item.intervaloEntreCaldasMin = null;
+            item.intervaloEntreCaldasTexto = "—";
+        } else {
+            const ant = analise.caldas[i - 1];
+            const diffMin = Math.round((item.timestampCalda - ant.timestampCalda) / 60000);
+            item.intervaloEntreCaldasMin = diffMin;
+            item.intervaloEntreCaldasTexto = window.CaldasEngine ? window.CaldasEngine.formatarIntervaloMinutos(diffMin) : `${diffMin} min`;
+        }
+    }
+}
+
+function confirmarCaldaUsuario(idx) {
+    if (!state.currentCaldasAnalise || !state.currentCaldasAnalise.caldas || !state.currentCaldasAnalise.caldas[idx]) return;
+    const c = state.currentCaldasAnalise.caldas[idx];
+    c.revisado = true;
+    c.confianca = "Alta confiança";
+    renderTabelaCaldasUsuario(state.currentCaldasAnalise);
+    renderGraficoAnalise(state.currentAnalysisFilteredHistory || []);
+}
+
+function descartarCaldaUsuario(idx) {
+    if (!state.currentCaldasAnalise || !state.currentCaldasAnalise.caldas || !state.currentCaldasAnalise.caldas[idx]) return;
+    const c = state.currentCaldasAnalise.caldas[idx];
+    if (!confirm(`Deseja remover a calda ${c.numeroTexto} (${c.horarioCalda} - ${c.tempMinimo}°C)?`)) return;
+
+    state.currentCaldasAnalise.caldas.splice(idx, 1);
+    recalcularCaldasUsuario(state.currentCaldasAnalise);
+    renderTabelaCaldasUsuario(state.currentCaldasAnalise);
+    renderGraficoAnalise(state.currentAnalysisFilteredHistory || []);
+}
+
+function abrirModalAjustarCaldaUsuario(idx) {
+    if (!state.currentCaldasAnalise || !state.currentCaldasAnalise.caldas || !state.currentCaldasAnalise.caldas[idx]) return;
+    const c = state.currentCaldasAnalise.caldas[idx];
+
+    const modal = $("modalEditarCaldaUsuario");
+    if (!modal) return;
+
+    if ($("modalCaldaUserTitulo")) $("modalCaldaUserTitulo").innerHTML = `<i class="fa-solid fa-fire-burner text-orange"></i> Ajustar ${c.numeroTexto} Calda`;
+    if ($("modalCaldaUserIndex")) $("modalCaldaUserIndex").value = String(idx);
+
+    let dataIso = "";
+    if (c.timestampCalda) {
+        const d = new Date(c.timestampCalda);
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, "0");
+        const dia = String(d.getDate()).padStart(2, "0");
+        dataIso = `${y}-${m}-${dia}`;
+    }
+    if ($("modalCaldaUserData")) $("modalCaldaUserData").value = dataIso;
+    if ($("modalCaldaUserHora")) $("modalCaldaUserHora").value = c.horarioCalda || "";
+    if ($("modalCaldaUserTemp")) $("modalCaldaUserTemp").value = c.tempMinimo || "";
+    if ($("modalCaldaUserObs")) $("modalCaldaUserObs").value = c.obs || "";
+
+    modal.style.display = "flex";
+}
+
+function abrirModalAdicionarCaldaUsuario() {
+    const modal = $("modalEditarCaldaUsuario");
+    if (!modal) return;
+
+    if ($("modalCaldaUserTitulo")) $("modalCaldaUserTitulo").innerHTML = `<i class="fa-solid fa-plus text-orange"></i> Adicionar Nova Calda Manual`;
+    if ($("modalCaldaUserIndex")) $("modalCaldaUserIndex").value = "-1";
+
+    const hoje = new Date();
+    const y = hoje.getFullYear();
+    const m = String(hoje.getMonth() + 1).padStart(2, "0");
+    const d = String(hoje.getDate()).padStart(2, "0");
+    const hora = String(hoje.getHours()).padStart(2, "0");
+    const min = String(hoje.getMinutes()).padStart(2, "0");
+
+    if ($("modalCaldaUserData")) $("modalCaldaUserData").value = `${y}-${m}-${d}`;
+    if ($("modalCaldaUserHora")) $("modalCaldaUserHora").value = `${hora}:${min}`;
+    if ($("modalCaldaUserTemp")) $("modalCaldaUserTemp").value = "";
+    if ($("modalCaldaUserObs")) $("modalCaldaUserObs").value = "Calda adicionada manualmente";
+
+    modal.style.display = "flex";
+}
+
+function fecharModalCaldaUsuario() {
+    const modal = $("modalEditarCaldaUsuario");
+    if (modal) modal.style.display = "none";
+}
+
+function salvarAjusteCaldaUsuario() {
+    const idxStr = $("modalCaldaUserIndex") ? $("modalCaldaUserIndex").value : "-1";
+    const idx = parseInt(idxStr, 10);
+    const dataVal = $("modalCaldaUserData")?.value;
+    const horaVal = $("modalCaldaUserHora")?.value;
+    const tempVal = parseFloat($("modalCaldaUserTemp")?.value);
+    const obsVal = $("modalCaldaUserObs")?.value || "";
+
+    if (!dataVal || !horaVal || isNaN(tempVal)) {
+        alert("Por favor, preencha a Data, o Horário e a Temperatura da calda.");
+        return;
+    }
+
+    const [yyyy, mm, dd] = dataVal.split("-").map(Number);
+    const [hh, min] = horaVal.split(":").map(Number);
+    const dt = new Date(yyyy, mm - 1, dd, hh, min, 0, 0);
+    const ts = dt.getTime();
+    const dataFormatada = `${String(dd).padStart(2, "0")}/${String(mm).padStart(2, "0")}/${yyyy}`;
+
+    if (!state.currentCaldasAnalise) {
+        state.currentCaldasAnalise = { sucesso: true, caldas: [] };
+    }
+
+    if (idx >= 0 && state.currentCaldasAnalise.caldas[idx]) {
+        const c = state.currentCaldasAnalise.caldas[idx];
+        c.horarioCalda = horaVal;
+        c.data = dataFormatada;
+        c.timestampCalda = ts;
+        c.tempMinimo = Math.round(tempVal);
+        c.obs = obsVal;
+        c.revisado = true;
+        c.confianca = "Alta confiança (Ajustada)";
+    } else {
+        state.currentCaldasAnalise.caldas.push({
+            id: `calda_manual_${ts}`,
+            horarioCalda: horaVal,
+            data: dataFormatada,
+            timestampCalda: ts,
+            tempMinimo: Math.round(tempVal),
+            horarioPico: "—",
+            timestampPico: null,
+            tempMaxima: null,
+            tempoSubidaMin: null,
+            tempoSubidaTexto: "—",
+            tempoDescidaMin: null,
+            tempoDescidaTexto: "—",
+            confianca: "Manual",
+            revisado: true,
+            origem: "manual",
+            obs: obsVal
+        });
+    }
+
+    recalcularCaldasUsuario(state.currentCaldasAnalise);
+    renderTabelaCaldasUsuario(state.currentCaldasAnalise);
+    renderGraficoAnalise(state.currentAnalysisFilteredHistory || []);
+    fecharModalCaldaUsuario();
+}
+
+function restaurarDeteccaoCaldasUsuario() {
+    const rows = state.currentAnalysisFilteredHistory || state.currentAnalysisRawHistory || [];
+    if (!rows.length) {
+        alert("Nenhuma leitura disponível para análise.");
+        return;
+    }
+
+    if (window.CaldasEngine && typeof window.CaldasEngine.detectarCaldas === "function") {
+        state.currentCaldasAnalise = window.CaldasEngine.detectarCaldas(rows, {
+            canal: (state.analysisChannelFilter === "c2") ? "canal_2" : "canal_1",
+            janelaSuavizacao: 5,
+            minDeltaT: 7.0,
+            minSeparacaoMinutos: 20
+        });
+        renderTabelaCaldasUsuario(state.currentCaldasAnalise);
+        renderGraficoAnalise(rows);
+    }
+}
+
 // 5.1 GRÁFICO FULLSCREEN LANDSCAPE (VISUALIZAÇÃO DE LADO NO CELULAR)
 // ==========================================================================
 
@@ -1515,6 +1910,67 @@ function renderGraficoLandscape(rows) {
             pointHoverBackgroundColor: "#ffffff",
             tension: 0.28,
             fill: true
+        });
+    }
+
+    // Adiciona marcadores de Caldas e Picos Térmicos no gráfico horizontal de tela cheia
+    const analiseLand = state.currentCaldasAnalise;
+    if (analiseLand && analiseLand.caldas && analiseLand.caldas.length > 0) {
+        const rowTimestamps = rows.map(r => new Date(r.created_at || r.data_hora).getTime());
+        const caldasDataLand = new Array(rows.length).fill(null);
+        const picosDataLand = new Array(rows.length).fill(null);
+
+        analiseLand.caldas.forEach(c => {
+            if (c.timestampCalda) {
+                let idxMin = -1;
+                let menorDiff = Infinity;
+                for (let i = 0; i < rowTimestamps.length; i++) {
+                    const diff = Math.abs(rowTimestamps[i] - c.timestampCalda);
+                    if (diff < menorDiff) { menorDiff = diff; idxMin = i; }
+                }
+                if (idxMin !== -1 && menorDiff <= 20 * 60 * 1000) {
+                    caldasDataLand[idxMin] = c.tempMinimo;
+                }
+            }
+            if (c.timestampPico && c.tempMaxima) {
+                let idxPico = -1;
+                let menorDiff = Infinity;
+                for (let i = 0; i < rowTimestamps.length; i++) {
+                    const diff = Math.abs(rowTimestamps[i] - c.timestampPico);
+                    if (diff < menorDiff) { menorDiff = diff; idxPico = i; }
+                }
+                if (idxPico !== -1 && menorDiff <= 20 * 60 * 1000) {
+                    picosDataLand[idxPico] = c.tempMaxima;
+                }
+            }
+        });
+
+        datasets.push({
+            id: "dataset-caldas-land",
+            label: "Caldas (Mínimos)",
+            data: caldasDataLand,
+            borderColor: "#ffffff",
+            backgroundColor: "#f97316",
+            borderWidth: 2,
+            pointRadius: 5.5,
+            pointHoverRadius: 8.5,
+            pointStyle: "circle",
+            showLine: false,
+            order: 1
+        });
+
+        datasets.push({
+            id: "dataset-picos-land",
+            label: "Picos Térmicos (Máximos)",
+            data: picosDataLand,
+            borderColor: "#ffffff",
+            backgroundColor: "#ef4444",
+            borderWidth: 2,
+            pointRadius: 6,
+            pointHoverRadius: 9,
+            pointStyle: "triangle",
+            showLine: false,
+            order: 2
         });
     }
 
