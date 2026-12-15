@@ -7199,7 +7199,7 @@ function setRetencaoFeedback(msg, tipo = "info") {
 }
 
 async function carregarEstatisticasRetencaoAdmin(mesesSimulados = null) {
-    if (!$("panelRetencaoBanco")) return;
+    if (!$("panelRetencaoBanco")) return { ok: false, error: "Painel não encontrado" };
 
     const icon = $("retencaoRefreshIcon");
     if (icon) icon.classList.add("fa-spin");
@@ -7225,14 +7225,19 @@ async function carregarEstatisticasRetencaoAdmin(mesesSimulados = null) {
                     `<i class="fa-solid fa-lock"></i> Faça login novamente no Painel Master para consultar as estatísticas de retenção.`,
                     "warning"
                 );
+            } else if (code === "57014") {
+                setRetencaoFeedback(
+                    `<i class="fa-solid fa-clock"></i> Tempo limite excedido na consulta. Execute o <b>thermolink_bloqueio_efetivo.sql</b> atualizado (otimizado com índice) no SQL Editor do Supabase.`,
+                    "warning"
+                );
             } else {
                 setRetencaoFeedback(`Erro ao consultar retenção: ${escapeHtml(msg)}`, "error");
             }
-            return;
+            return { ok: false, code, error: msg };
         }
 
         const stats = Array.isArray(data) && data.length > 0 ? data[0] : null;
-        if (!stats) return;
+        if (!stats) return { ok: false, error: "Sem resposta do servidor" };
 
         _retencaoUltimasStats = stats;
 
@@ -7275,8 +7280,10 @@ async function carregarEstatisticasRetencaoAdmin(mesesSimulados = null) {
         }
 
         setRetencaoFeedback("");
+        return { ok: true, stats };
     } catch (err) {
         console.warn("[Retenção Admin] Erro ao carregar estatísticas:", err);
+        return { ok: false, error: err.message || String(err) };
     } finally {
         if (icon) setTimeout(() => icon.classList.remove("fa-spin"), 350);
     }
@@ -7331,9 +7338,18 @@ async function executarLimpezaLeiturasAdmin() {
     const labelMeses = meses === 1 ? "1 mês" : `${meses} meses`;
 
     // Atualiza prévia antes de confirmar
-    await carregarEstatisticasRetencaoAdmin(meses);
-    const qtdPrevista = Number(_retencaoUltimasStats?.leituras_a_excluir || 0);
-    const dataCorteStr = formatarDataCurtaBr(_retencaoUltimasStats?.data_corte);
+    const consulta = await carregarEstatisticasRetencaoAdmin(meses);
+    if (!consulta.ok) {
+        if (consulta.code === "42501") {
+            exigirReloginAdmin("Sua sessão Master Admin expirou. Faça login novamente para executar a limpeza.");
+            return;
+        }
+        alert(`Não foi possível consultar as leituras antigas:\n${consulta.error}\n\nExecute o arquivo thermolink_bloqueio_efetivo.sql atualizado no Supabase e tente novamente.`);
+        return;
+    }
+
+    const qtdPrevista = Number(consulta.stats?.leituras_a_excluir || 0);
+    const dataCorteStr = formatarDataCurtaBr(consulta.stats?.data_corte);
 
     if (qtdPrevista === 0) {
         setRetencaoFeedback(
@@ -7364,11 +7380,11 @@ async function executarLimpezaLeiturasAdmin() {
     let lotes = 0;
 
     try {
-        while (lotes < 40) {
+        while (lotes < 200) {
             lotes++;
             const { data, error } = await sb.rpc("fn_admin_limpar_leituras_antigas", {
                 p_meses: meses,
-                p_limite_lote: 50000
+                p_limite_lote: 5000
             });
 
             if (error) {
@@ -7387,7 +7403,7 @@ async function executarLimpezaLeiturasAdmin() {
             totalExcluidas += apagadasLote;
 
             setRetencaoFeedback(
-                `<i class="fa-solid fa-spinner fa-spin"></i> Removidas <b>${formatarNumeroBr(totalExcluidas)}</b> leituras antigas (restantes: ${formatarNumeroBr(restantes)})...`,
+                `<i class="fa-solid fa-spinner fa-spin"></i> Removidas <b>${formatarNumeroBr(totalExcluidas)}</b> leituras antigas (restantes: ${restantes > 100000 ? "100.000+" : formatarNumeroBr(restantes)})...`,
                 "info"
             );
 

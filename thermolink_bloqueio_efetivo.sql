@@ -687,6 +687,9 @@ INSERT INTO public.retencao_config (id, meses_retencao, limpeza_automatica)
 VALUES ('config_retencao', 2, true)
 ON CONFLICT (id) DO NOTHING;
 
+-- Garante índice B-Tree em created_at para consultas e exclusões ultrarrápidas sem timeout
+CREATE INDEX IF NOT EXISTS idx_leituras_created_at_desc ON public.leituras(created_at DESC);
+
 -- Função interna para limpeza automática (pode ser chamada pelo pg_cron diariamente)
 CREATE OR REPLACE FUNCTION public.fn_limpar_leituras_antigas_auto()
 RETURNS BIGINT
@@ -700,6 +703,8 @@ DECLARE
     v_lote         BIGINT := 0;
     v_total_apag   BIGINT := 0;
 BEGIN
+    PERFORM set_config('statement_timeout', '120000', true);
+
     SELECT meses_retencao, limpeza_automatica
     INTO v_meses, v_auto
     FROM public.retencao_config
@@ -713,13 +718,14 @@ BEGIN
     v_meses := GREATEST(1, LEAST(36, COALESCE(v_meses, 2)));
     v_cutoff := NOW() - make_interval(months => v_meses);
 
-    -- Remove em lotes de até 50.000 linhas para evitar travamentos
+    -- Remove em lotes indexados de 5.000 linhas para evitar travamentos ou timeout
     LOOP
         WITH alvo AS (
-            SELECT id
-            FROM public.leituras
-            WHERE COALESCE(created_at, data_hora) < v_cutoff
-            LIMIT 50000
+            SELECT l.id
+            FROM public.leituras l
+            WHERE l.created_at < v_cutoff
+            ORDER BY l.created_at ASC
+            LIMIT 5000
         )
         DELETE FROM public.leituras l
         USING alvo a
@@ -727,7 +733,7 @@ BEGIN
 
         GET DIAGNOSTICS v_lote = ROW_COUNT;
         v_total_apag := v_total_apag + v_lote;
-        EXIT WHEN v_lote < 50000;
+        EXIT WHEN v_lote < 5000;
     END LOOP;
 
     UPDATE public.retencao_config
@@ -740,7 +746,7 @@ BEGIN
 END;
 $$;
 
--- Consulta estatísticas de espaço e quantas leituras serão removidas para o período escolhido
+-- Consulta estatísticas de espaço e quantas leituras serão removidas (otimizada com índices)
 CREATE OR REPLACE FUNCTION public.fn_admin_estatisticas_retencao(
     p_meses INT DEFAULT NULL
 )
@@ -776,6 +782,9 @@ BEGIN
         RAISE EXCEPTION 'Sessão administrativa não autenticada.' USING ERRCODE = '42501';
     END IF;
 
+    -- Estende timeout local para suportar tabelas grandes sem cancelar consulta
+    PERFORM set_config('statement_timeout', '25000', true);
+
     SELECT rc.meses_retencao, rc.limpeza_automatica, rc.ultima_limpeza_em, rc.ultimo_total_excluido
     INTO v_cfg_meses, v_auto, v_ult_em, v_ult_tot
     FROM public.retencao_config rc
@@ -786,14 +795,39 @@ BEGIN
     v_sim_meses := GREATEST(1, LEAST(36, COALESCE(p_meses, v_cfg_meses)));
     v_cutoff := NOW() - make_interval(months => v_sim_meses);
 
-    SELECT COUNT(*), MIN(COALESCE(l.created_at, l.data_hora)), MAX(COALESCE(l.created_at, l.data_hora))
-    INTO v_tot, v_min_dt, v_max_dt
-    FROM public.leituras l;
-
-    SELECT COUNT(*)
-    INTO v_excluir
+    -- Consultas indexadas instantâneas (< 1ms) para data mais antiga e mais recente
+    SELECT l.created_at INTO v_min_dt
     FROM public.leituras l
-    WHERE COALESCE(l.created_at, l.data_hora) < v_cutoff;
+    WHERE l.created_at IS NOT NULL
+    ORDER BY l.created_at ASC
+    LIMIT 1;
+
+    SELECT l.created_at INTO v_max_dt
+    FROM public.leituras l
+    WHERE l.created_at IS NOT NULL
+    ORDER BY l.created_at DESC
+    LIMIT 1;
+
+    -- Estimativa ultrarrápida do catálogo do PostgreSQL (evita full scan em tabelas gigantes)
+    SELECT GREATEST(0, COALESCE(c.reltuples::BIGINT, 0))
+    INTO v_tot
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = 'leituras';
+
+    IF v_tot = 0 AND v_max_dt IS NOT NULL THEN
+        SELECT COUNT(*) INTO v_tot FROM public.leituras;
+    END IF;
+
+    -- Contagem indexada direta em created_at (sem COALESCE para usar idx_leituras_created_at_desc)
+    IF v_min_dt IS NOT NULL AND v_min_dt < v_cutoff THEN
+        SELECT COUNT(*)
+        INTO v_excluir
+        FROM public.leituras l
+        WHERE l.created_at < v_cutoff;
+    ELSE
+        v_excluir := 0;
+    END IF;
 
     RETURN QUERY SELECT
         v_cfg_meses,
@@ -862,10 +896,10 @@ BEGIN
 END;
 $$;
 
--- Executa a exclusão em lote seguro das leituras mais antigas que p_meses
+-- Executa a exclusão em lote seguro e indexado das leituras mais antigas que p_meses
 CREATE OR REPLACE FUNCTION public.fn_admin_limpar_leituras_antigas(
     p_meses       INT DEFAULT NULL,
-    p_limite_lote INT DEFAULT 50000
+    p_limite_lote INT DEFAULT 5000
 )
 RETURNS TABLE (
     excluidas               BIGINT,
@@ -879,7 +913,7 @@ SET search_path = public, extensions
 LANGUAGE plpgsql AS $$
 DECLARE
     v_meses     INT;
-    v_lote      INT := GREATEST(1000, LEAST(100000, COALESCE(p_limite_lote, 50000)));
+    v_lote      INT := GREATEST(500, LEAST(25000, COALESCE(p_limite_lote, 5000)));
     v_cutoff    TIMESTAMPTZ;
     v_apagadas  BIGINT := 0;
     v_restantes BIGINT := 0;
@@ -888,6 +922,8 @@ BEGIN
     IF NOT public.fn_is_master_admin() THEN
         RAISE EXCEPTION 'Sessão administrativa não autenticada.' USING ERRCODE = '42501';
     END IF;
+
+    PERFORM set_config('statement_timeout', '25000', true);
 
     IF p_meses IS NOT NULL THEN
         v_meses := GREATEST(1, LEAST(36, p_meses));
@@ -904,7 +940,8 @@ BEGIN
     WITH alvo AS (
         SELECT l.id
         FROM public.leituras l
-        WHERE COALESCE(l.created_at, l.data_hora) < v_cutoff
+        WHERE l.created_at < v_cutoff
+        ORDER BY l.created_at ASC
         LIMIT v_lote
     )
     DELETE FROM public.leituras l
@@ -913,11 +950,20 @@ BEGIN
 
     GET DIAGNOSTICS v_apagadas = ROW_COUNT;
 
+    -- Verifica rapidamente se ainda existem leituras antigas (limitado para nunca dar timeout)
     SELECT COUNT(*) INTO v_restantes
-    FROM public.leituras l
-    WHERE COALESCE(l.created_at, l.data_hora) < v_cutoff;
+    FROM (
+        SELECT 1
+        FROM public.leituras l
+        WHERE l.created_at < v_cutoff
+        LIMIT 100001
+    ) sub;
 
-    SELECT COUNT(*) INTO v_total FROM public.leituras;
+    SELECT GREATEST(0, COALESCE(c.reltuples::BIGINT, 0))
+    INTO v_total
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = 'leituras';
 
     UPDATE public.retencao_config
     SET ultima_limpeza_em = NOW(),
