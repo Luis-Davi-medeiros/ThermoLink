@@ -289,6 +289,86 @@
                     </div>
                 </div>
 
+                <!-- MANUTENÇÃO & RETENÇÃO DO BANCO DE DADOS (LIMPEZA DE LEITURAS ANTIGAS) -->
+                <div class="panel-box" id="panelRetencaoBanco" style="margin-top: 20px;">
+                    <div class="panel-header" style="flex-wrap: wrap; gap: 12px;">
+                        <div>
+                            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                <h3><i class="fa-solid fa-broom" style="color: var(--orange); margin-right: 6px;"></i> Retenção &amp; Limpeza do Banco de Dados</h3>
+                                <span class="tag-pill" id="retencaoBadgeTamanho" style="background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.35); color: #7dd3fc;">
+                                    <i class="fa-solid fa-hard-drive" style="margin-right: 4px;"></i> Tabela leituras: <b id="retencaoTamanhoVal">--</b>
+                                </span>
+                            </div>
+                            <p>Defina quantos meses de leituras manter no Supabase e exclua registros mais antigos para evitar lotar o banco</p>
+                        </div>
+                        <button type="button" class="btn-icon-subtle" onclick="carregarEstatisticasRetencaoAdmin()" title="Atualizar estatísticas do banco" style="background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; color: #cbd5e1; padding: 6px 12px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px;">
+                            <i class="fa-solid fa-rotate" id="retencaoRefreshIcon"></i>
+                            <span>Atualizar</span>
+                        </button>
+                    </div>
+
+                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px;">
+                        <div style="background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(255,255,255,0.07); border-radius: 12px; padding: 14px;">
+                            <span style="font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: 700; letter-spacing: 0.4px;">Total de Leituras</span>
+                            <div id="retencaoTotalLeituras" style="font-size: 22px; font-weight: 800; color: #ffffff; margin-top: 4px;">--</div>
+                            <div id="retencaoPeriodoLeituras" style="font-size: 11px; color: #64748b; margin-top: 2px;">Aguardando consulta...</div>
+                        </div>
+
+                        <div style="background: rgba(244, 63, 94, 0.08); border: 1px solid rgba(244, 63, 94, 0.25); border-radius: 12px; padding: 14px;">
+                            <span style="font-size: 11px; color: #fda4af; text-transform: uppercase; font-weight: 700; letter-spacing: 0.4px;">Mais Antigas (A Excluir)</span>
+                            <div id="retencaoAExcluir" style="font-size: 22px; font-weight: 800; color: #fb7185; margin-top: 4px;">--</div>
+                            <div id="retencaoDataCorte" style="font-size: 11px; color: #cbd5e1; margin-top: 2px;">Anteriores a --/--/----</div>
+                        </div>
+
+                        <div style="background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(255,255,255,0.07); border-radius: 12px; padding: 14px;">
+                            <span style="font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: 700; letter-spacing: 0.4px;">Política Salva</span>
+                            <div id="retencaoPoliticaAtual" style="font-size: 18px; font-weight: 800; color: #38bdf8; margin-top: 4px;">Últimos 2 meses</div>
+                            <div id="retencaoStatusAuto" style="font-size: 11px; color: #34d399; margin-top: 4px;">Limpeza automática: Ativa</div>
+                        </div>
+
+                        <div style="background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(255,255,255,0.07); border-radius: 12px; padding: 14px;">
+                            <span style="font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: 700; letter-spacing: 0.4px;">Última Limpeza</span>
+                            <div id="retencaoUltimaLimpeza" style="font-size: 15px; font-weight: 700; color: #f8fafc; margin-top: 6px;">Nunca executada</div>
+                            <div id="retencaoUltimoTotal" style="font-size: 11px; color: #94a3b8; margin-top: 4px;">0 registros removidos</div>
+                        </div>
+                    </div>
+
+                    <div style="display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px; background: rgba(15, 23, 42, 0.5); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 14px 16px;">
+                        <div style="display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px;">
+                            <div>
+                                <label for="retencaoSelectMeses" style="display: block; font-size: 11.5px; font-weight: 700; color: #cbd5e1; margin-bottom: 6px;">
+                                    Manter leituras dos últimos:
+                                </label>
+                                <select id="retencaoSelectMeses" onchange="aoAlterarPeriodoRetencaoAdmin()" style="background: #0b1929; border: 1px solid rgba(255,255,255,0.16); color: #ffffff; border-radius: 8px; padding: 9px 14px; font-size: 13px; font-weight: 600; min-width: 220px;">
+                                    <option value="1">Último 1 mês (30 dias)</option>
+                                    <option value="2" selected>Últimos 2 meses (Recomendado)</option>
+                                    <option value="3">Últimos 3 meses</option>
+                                    <option value="6">Últimos 6 meses</option>
+                                    <option value="12">Últimos 12 meses (1 ano)</option>
+                                </select>
+                            </div>
+
+                            <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: #e2e8f0; cursor: pointer; padding-bottom: 9px;">
+                                <input type="checkbox" id="retencaoAutoCheck" checked style="width: 16px; height: 16px; accent-color: var(--orange); cursor: pointer;">
+                                <span>Ativar limpeza automática diária</span>
+                            </label>
+                        </div>
+
+                        <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
+                            <button type="button" id="btnSalvarRetencao" class="btn-primary-admin" onclick="salvarPoliticaRetencaoAdmin()" style="background: rgba(56, 189, 248, 0.16); border: 1px solid rgba(56, 189, 248, 0.4); color: #7dd3fc;">
+                                <i class="fa-solid fa-floppy-disk"></i>
+                                <span>Salvar Período</span>
+                            </button>
+                            <button type="button" id="btnLimparLeiturasAgora" class="btn-primary-admin" onclick="executarLimpezaLeiturasAdmin()" style="background: #e11d48; border: 1px solid #f43f5e; color: #ffffff;">
+                                <i class="fa-solid fa-trash-can"></i>
+                                <span>Excluir Leituras Antigas Agora</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div id="retencaoFeedbackMsg" style="margin-top: 10px; font-size: 12px; color: #94a3b8; display: none;"></div>
+                </div>
+
             </section>
 
             <!-- ========================================================

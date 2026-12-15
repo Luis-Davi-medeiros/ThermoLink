@@ -81,10 +81,14 @@ FOR ALL
 USING (auth.role() = 'service_role')
 WITH CHECK (auth.role() = 'service_role');
 
--- Seed inicial do Master Admin (mesma senha configurada no painel, armazenada em bcrypt)
-INSERT INTO public.admin_credentials (username, password_hash)
-VALUES ('admin', crypt('thermolink2026', gen_salt('bf', 10)))
-ON CONFLICT (username) DO NOTHING;
+-- Seed inicial do Master Admin (compatível com pgcrypto em 'extensions' ou 'public')
+DO $$
+BEGIN
+    PERFORM set_config('search_path', 'public, extensions', true);
+    INSERT INTO public.admin_credentials (username, password_hash)
+    VALUES ('admin', crypt('thermolink2026', gen_salt('bf', 10)))
+    ON CONFLICT (username) DO NOTHING;
+END $$;
 
 -- Função RPC de login do Master Admin (gera token criptográfico de 256 bits)
 CREATE OR REPLACE FUNCTION public.fn_admin_login(
@@ -97,7 +101,7 @@ RETURNS TABLE (
     expires_at  TIMESTAMPTZ
 )
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, extensions
 LANGUAGE plpgsql AS $$
 DECLARE
     v_valid     BOOLEAN := FALSE;
@@ -125,6 +129,53 @@ BEGIN
     VALUES (v_token, LOWER(TRIM(p_username)), v_expires);
 
     RETURN QUERY SELECT TRUE, v_token, v_expires;
+END;
+$$;
+
+-- Função RPC explícita para o Master Admin bloquear ou liberar uma cerâmica
+-- (Nunca falha silenciosamente com 0 linhas: exige sessão admin válida e retorna o registro atualizado)
+CREATE OR REPLACE FUNCTION public.fn_admin_alterar_status_ceramica(
+    p_ceramica_id TEXT,
+    p_status      TEXT,
+    p_motivo      TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    id              TEXT,
+    nome            TEXT,
+    status          TEXT,
+    motivo_bloqueio TEXT,
+    bloqueado_em    TIMESTAMPTZ
+)
+SECURITY DEFINER
+SET search_path = public, extensions
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_status TEXT := CASE
+        WHEN LOWER(TRIM(COALESCE(p_status, ''))) IN ('bloqueado', 'suspenso', 'inativo', 'desativado') THEN 'Bloqueado'
+        ELSE 'Ativo'
+    END;
+BEGIN
+    IF NOT public.fn_is_master_admin() THEN
+        RAISE EXCEPTION 'Sessão administrativa expirada ou não autenticada. Faça login novamente no Painel Master.'
+            USING ERRCODE = '42501';
+    END IF;
+
+    IF p_ceramica_id IS NULL OR TRIM(p_ceramica_id) = '' THEN
+        RAISE EXCEPTION 'ID da cerâmica inválido.';
+    END IF;
+
+    RETURN QUERY
+    UPDATE public.ceramicas c
+    SET status = v_status,
+        motivo_bloqueio = CASE WHEN v_status = 'Bloqueado' THEN p_motivo ELSE NULL END,
+        bloqueado_em = CASE WHEN v_status = 'Bloqueado' THEN NOW() ELSE NULL END,
+        updated_at = NOW()
+    WHERE c.id = TRIM(p_ceramica_id)
+    RETURNING c.id, c.nome, c.status, c.motivo_bloqueio, c.bloqueado_em;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Cerâmica "%" não encontrada no banco de dados.', p_ceramica_id;
+    END IF;
 END;
 $$;
 
@@ -611,10 +662,307 @@ BEGIN
 END $$;
 
 -- ==============================================================================
--- 5. GRANTS DE EXECUÇÃO DAS RPCs SEGURAS
+-- 5. RETENÇÃO & LIMPEZA DE LEITURAS ANTIGAS (EVITA ENCHER O BANCO DE DADOS)
+-- ==============================================================================
+
+CREATE TABLE IF NOT EXISTS public.retencao_config (
+    id                    TEXT PRIMARY KEY DEFAULT 'config_retencao',
+    meses_retencao        INT NOT NULL DEFAULT 2,
+    limpeza_automatica    BOOLEAN NOT NULL DEFAULT true,
+    ultima_limpeza_em     TIMESTAMPTZ,
+    ultimo_total_excluido BIGINT NOT NULL DEFAULT 0,
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.retencao_config ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "rls_retencao_config_admin_only" ON public.retencao_config;
+CREATE POLICY "rls_retencao_config_admin_only"
+ON public.retencao_config
+FOR ALL
+USING (public.fn_is_master_admin())
+WITH CHECK (public.fn_is_master_admin());
+
+INSERT INTO public.retencao_config (id, meses_retencao, limpeza_automatica)
+VALUES ('config_retencao', 2, true)
+ON CONFLICT (id) DO NOTHING;
+
+-- Função interna para limpeza automática (pode ser chamada pelo pg_cron diariamente)
+CREATE OR REPLACE FUNCTION public.fn_limpar_leituras_antigas_auto()
+RETURNS BIGINT
+SECURITY DEFINER
+SET search_path = public, extensions
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_meses        INT := 2;
+    v_auto         BOOLEAN := TRUE;
+    v_cutoff       TIMESTAMPTZ;
+    v_lote         BIGINT := 0;
+    v_total_apag   BIGINT := 0;
+BEGIN
+    SELECT meses_retencao, limpeza_automatica
+    INTO v_meses, v_auto
+    FROM public.retencao_config
+    WHERE id = 'config_retencao'
+    LIMIT 1;
+
+    IF NOT COALESCE(v_auto, TRUE) THEN
+        RETURN 0;
+    END IF;
+
+    v_meses := GREATEST(1, LEAST(36, COALESCE(v_meses, 2)));
+    v_cutoff := NOW() - make_interval(months => v_meses);
+
+    -- Remove em lotes de até 50.000 linhas para evitar travamentos
+    LOOP
+        WITH alvo AS (
+            SELECT id
+            FROM public.leituras
+            WHERE COALESCE(created_at, data_hora) < v_cutoff
+            LIMIT 50000
+        )
+        DELETE FROM public.leituras l
+        USING alvo a
+        WHERE l.id = a.id;
+
+        GET DIAGNOSTICS v_lote = ROW_COUNT;
+        v_total_apag := v_total_apag + v_lote;
+        EXIT WHEN v_lote < 50000;
+    END LOOP;
+
+    UPDATE public.retencao_config
+    SET ultima_limpeza_em = NOW(),
+        ultimo_total_excluido = v_total_apag,
+        updated_at = NOW()
+    WHERE id = 'config_retencao';
+
+    RETURN v_total_apag;
+END;
+$$;
+
+-- Consulta estatísticas de espaço e quantas leituras serão removidas para o período escolhido
+CREATE OR REPLACE FUNCTION public.fn_admin_estatisticas_retencao(
+    p_meses INT DEFAULT NULL
+)
+RETURNS TABLE (
+    meses_configurados      INT,
+    meses_simulados         INT,
+    limpeza_automatica      BOOLEAN,
+    ultima_limpeza_em       TIMESTAMPTZ,
+    ultimo_total_excluido   BIGINT,
+    total_leituras          BIGINT,
+    leituras_a_excluir      BIGINT,
+    leitura_mais_antiga     TIMESTAMPTZ,
+    leitura_mais_recente    TIMESTAMPTZ,
+    data_corte              TIMESTAMPTZ,
+    tamanho_tabela_leituras TEXT
+)
+SECURITY DEFINER
+SET search_path = public, extensions
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_cfg_meses INT := 2;
+    v_sim_meses INT := 2;
+    v_auto      BOOLEAN := TRUE;
+    v_ult_em    TIMESTAMPTZ;
+    v_ult_tot   BIGINT := 0;
+    v_cutoff    TIMESTAMPTZ;
+    v_tot       BIGINT := 0;
+    v_excluir   BIGINT := 0;
+    v_min_dt    TIMESTAMPTZ;
+    v_max_dt    TIMESTAMPTZ;
+BEGIN
+    IF NOT public.fn_is_master_admin() THEN
+        RAISE EXCEPTION 'Sessão administrativa não autenticada.' USING ERRCODE = '42501';
+    END IF;
+
+    SELECT rc.meses_retencao, rc.limpeza_automatica, rc.ultima_limpeza_em, rc.ultimo_total_excluido
+    INTO v_cfg_meses, v_auto, v_ult_em, v_ult_tot
+    FROM public.retencao_config rc
+    WHERE rc.id = 'config_retencao'
+    LIMIT 1;
+
+    v_cfg_meses := GREATEST(1, LEAST(36, COALESCE(v_cfg_meses, 2)));
+    v_sim_meses := GREATEST(1, LEAST(36, COALESCE(p_meses, v_cfg_meses)));
+    v_cutoff := NOW() - make_interval(months => v_sim_meses);
+
+    SELECT COUNT(*), MIN(COALESCE(l.created_at, l.data_hora)), MAX(COALESCE(l.created_at, l.data_hora))
+    INTO v_tot, v_min_dt, v_max_dt
+    FROM public.leituras l;
+
+    SELECT COUNT(*)
+    INTO v_excluir
+    FROM public.leituras l
+    WHERE COALESCE(l.created_at, l.data_hora) < v_cutoff;
+
+    RETURN QUERY SELECT
+        v_cfg_meses,
+        v_sim_meses,
+        COALESCE(v_auto, TRUE),
+        v_ult_em,
+        COALESCE(v_ult_tot, 0),
+        COALESCE(v_tot, 0),
+        COALESCE(v_excluir, 0),
+        v_min_dt,
+        v_max_dt,
+        v_cutoff,
+        pg_size_pretty(pg_total_relation_size('public.leituras'));
+END;
+$$;
+
+-- Salva política de retenção escolhida no painel admin (ex: 1, 2, 3, 6 ou 12 meses)
+CREATE OR REPLACE FUNCTION public.fn_admin_salvar_config_retencao(
+    p_meses INT,
+    p_auto  BOOLEAN DEFAULT TRUE
+)
+RETURNS TABLE (
+    meses_retencao     INT,
+    limpeza_automatica BOOLEAN,
+    updated_at         TIMESTAMPTZ
+)
+SECURITY DEFINER
+SET search_path = public, extensions
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_meses INT := GREATEST(1, LEAST(36, COALESCE(p_meses, 2)));
+BEGIN
+    IF NOT public.fn_is_master_admin() THEN
+        RAISE EXCEPTION 'Sessão administrativa não autenticada.' USING ERRCODE = '42501';
+    END IF;
+
+    INSERT INTO public.retencao_config (id, meses_retencao, limpeza_automatica, updated_at)
+    VALUES ('config_retencao', v_meses, COALESCE(p_auto, TRUE), NOW())
+    ON CONFLICT (id) DO UPDATE
+    SET meses_retencao = EXCLUDED.meses_retencao,
+        limpeza_automatica = EXCLUDED.limpeza_automatica,
+        updated_at = NOW();
+
+    -- Agenda/atualiza rotina automática diária se a extensão pg_cron estiver disponível
+    BEGIN
+        IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+            PERFORM cron.unschedule('thermolink_limpeza_leituras_diaria')
+            WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'thermolink_limpeza_leituras_diaria');
+
+            IF COALESCE(p_auto, TRUE) THEN
+                PERFORM cron.schedule(
+                    'thermolink_limpeza_leituras_diaria',
+                    '0 3 * * *',
+                    'SELECT public.fn_limpar_leituras_antigas_auto();'
+                );
+            END IF;
+        END IF;
+    EXCEPTION WHEN OTHERS THEN
+        NULL;
+    END;
+
+    RETURN QUERY
+    SELECT rc.meses_retencao, rc.limpeza_automatica, rc.updated_at
+    FROM public.retencao_config rc
+    WHERE rc.id = 'config_retencao';
+END;
+$$;
+
+-- Executa a exclusão em lote seguro das leituras mais antigas que p_meses
+CREATE OR REPLACE FUNCTION public.fn_admin_limpar_leituras_antigas(
+    p_meses       INT DEFAULT NULL,
+    p_limite_lote INT DEFAULT 50000
+)
+RETURNS TABLE (
+    excluidas               BIGINT,
+    restantes_antigas       BIGINT,
+    total_atual             BIGINT,
+    data_corte              TIMESTAMPTZ,
+    tamanho_tabela_leituras TEXT
+)
+SECURITY DEFINER
+SET search_path = public, extensions
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_meses     INT;
+    v_lote      INT := GREATEST(1000, LEAST(100000, COALESCE(p_limite_lote, 50000)));
+    v_cutoff    TIMESTAMPTZ;
+    v_apagadas  BIGINT := 0;
+    v_restantes BIGINT := 0;
+    v_total     BIGINT := 0;
+BEGIN
+    IF NOT public.fn_is_master_admin() THEN
+        RAISE EXCEPTION 'Sessão administrativa não autenticada.' USING ERRCODE = '42501';
+    END IF;
+
+    IF p_meses IS NOT NULL THEN
+        v_meses := GREATEST(1, LEAST(36, p_meses));
+    ELSE
+        SELECT rc.meses_retencao INTO v_meses
+        FROM public.retencao_config rc
+        WHERE rc.id = 'config_retencao'
+        LIMIT 1;
+        v_meses := GREATEST(1, LEAST(36, COALESCE(v_meses, 2)));
+    END IF;
+
+    v_cutoff := NOW() - make_interval(months => v_meses);
+
+    WITH alvo AS (
+        SELECT l.id
+        FROM public.leituras l
+        WHERE COALESCE(l.created_at, l.data_hora) < v_cutoff
+        LIMIT v_lote
+    )
+    DELETE FROM public.leituras l
+    USING alvo a
+    WHERE l.id = a.id;
+
+    GET DIAGNOSTICS v_apagadas = ROW_COUNT;
+
+    SELECT COUNT(*) INTO v_restantes
+    FROM public.leituras l
+    WHERE COALESCE(l.created_at, l.data_hora) < v_cutoff;
+
+    SELECT COUNT(*) INTO v_total FROM public.leituras;
+
+    UPDATE public.retencao_config
+    SET ultima_limpeza_em = NOW(),
+        ultimo_total_excluido = CASE
+            WHEN v_apagadas > 0 THEN v_apagadas
+            ELSE ultimo_total_excluido
+        END,
+        updated_at = NOW()
+    WHERE id = 'config_retencao';
+
+    RETURN QUERY SELECT
+        v_apagadas,
+        v_restantes,
+        v_total,
+        v_cutoff,
+        pg_size_pretty(pg_total_relation_size('public.leituras'));
+END;
+$$;
+
+-- Tenta agendar limpeza automática diária (03:00 UTC) caso pg_cron já esteja habilitado
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+        IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'thermolink_limpeza_leituras_diaria') THEN
+            PERFORM cron.unschedule('thermolink_limpeza_leituras_diaria');
+        END IF;
+        PERFORM cron.schedule(
+            'thermolink_limpeza_leituras_diaria',
+            '0 3 * * *',
+            'SELECT public.fn_limpar_leituras_antigas_auto();'
+        );
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pg_cron não habilitado neste projeto (limpeza manual e ao abrir o Admin funcionam normalmente).';
+END $$;
+
+-- ==============================================================================
+-- 6. GRANTS DE EXECUÇÃO DAS RPCs SEGURAS
 -- ==============================================================================
 GRANT EXECUTE ON FUNCTION public.fn_admin_login(TEXT, TEXT) TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.fn_admin_logout(TEXT) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.fn_admin_alterar_status_ceramica(TEXT, TEXT, TEXT) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.fn_admin_estatisticas_retencao(INT) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.fn_admin_salvar_config_retencao(INT, BOOLEAN) TO anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.fn_admin_limpar_leituras_antigas(INT, INT) TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.fn_is_master_admin() TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.fn_ceramica_esta_ativa(TEXT) TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.fn_dispositivo_ceramica_ativa(BIGINT, TEXT) TO anon, authenticated, service_role;
@@ -629,3 +977,4 @@ GRANT SELECT, INSERT ON public.leituras TO anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.ceramica_contatos TO anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.whatsapp_config TO anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.whatsapp_logs TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON public.retencao_config TO anon, authenticated;

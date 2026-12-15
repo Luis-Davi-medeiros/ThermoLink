@@ -458,14 +458,46 @@ async function carregarDadosSupabase() {
 // 2. AUTENTICAÇÃO MASTER ADMIN
 // ==========================================================================
 
-function verificarAuthMaster() {
+async function verificarAuthMaster() {
     const session = sessionStorage.getItem("thermolink_master_auth");
+    const token = sessionStorage.getItem("thermolink_master_token");
+
     if (session === "authenticated") {
+        // Valida se o token administrativo está válido no Supabase (quando RLS de admin está ativo)
+        let precisaRelogar = false;
+        try {
+            const { data: isAdm, error } = await sb.rpc("fn_is_master_admin");
+            if (!error && isAdm === false) {
+                precisaRelogar = true;
+            }
+        } catch (e) {
+            // Se offline ou sem RPC instalada ainda, mantém acesso local se houver token ou fallback
+            if (!token) precisaRelogar = false;
+        }
+
+        if (precisaRelogar) {
+            sessionStorage.removeItem("thermolink_master_auth");
+            sessionStorage.removeItem("thermolink_master_token");
+            adminState.isLoggedIn = false;
+            $("adminLoginModal").classList.remove("hidden");
+            return;
+        }
+
         adminState.isLoggedIn = true;
         $("adminLoginModal").classList.add("hidden");
         inicializarPainelMaster();
     } else {
         $("adminLoginModal").classList.remove("hidden");
+    }
+}
+
+function exigirReloginAdmin(motivo) {
+    sessionStorage.removeItem("thermolink_master_token");
+    sessionStorage.removeItem("thermolink_master_auth");
+    adminState.isLoggedIn = false;
+    $("adminLoginModal")?.classList.remove("hidden");
+    if (motivo) {
+        alert(motivo);
     }
 }
 
@@ -993,6 +1025,91 @@ function alternarBloqueioCliente(clienteId) {
     }
 }
 
+async function persistirStatusCeramicaSupabase(clienteId, novoStatus, motivo) {
+    const agoraIso = new Date().toISOString();
+
+    // 1. Tenta via RPC segura dedicada fn_admin_alterar_status_ceramica (nunca falha silenciosamente!)
+    try {
+        const { data: rpcData, error: rpcErr } = await sb.rpc("fn_admin_alterar_status_ceramica", {
+            p_ceramica_id: clienteId,
+            p_status: novoStatus,
+            p_motivo: novoStatus === "Bloqueado" ? motivo : null
+        });
+
+        if (!rpcErr && Array.isArray(rpcData) && rpcData.length > 0) {
+            return { ok: true, row: rpcData[0] };
+        }
+
+        if (rpcErr) {
+            const code = String(rpcErr.code || "");
+            const msg = String(rpcErr.message || "");
+            if (code === "42501" || msg.toLowerCase().includes("não autenticada") || msg.toLowerCase().includes("expirada")) {
+                return { ok: false, authExpired: true, error: msg || "Sessão administrativa expirada." };
+            }
+            const isMissingRpc = code === "PGRST202" || code === "42883" || msg.includes("fn_admin_alterar_status_ceramica");
+            if (!isMissingRpc) {
+                return { ok: false, error: msg || "Erro ao alterar status da cerâmica." };
+            }
+        }
+    } catch (errRpc) {
+        console.warn("[Supabase] Erro na RPC fn_admin_alterar_status_ceramica:", errRpc);
+    }
+
+    // 2. Fallback para UPDATE direto com .select() para garantir que realmente gravou 1 linha
+    try {
+        const payloadFull = novoStatus === "Bloqueado"
+            ? { status: "Bloqueado", motivo_bloqueio: motivo, bloqueado_em: agoraIso, updated_at: agoraIso }
+            : { status: "Ativo", motivo_bloqueio: null, bloqueado_em: null, updated_at: agoraIso };
+
+        let { data, error } = await sb
+            .from("ceramicas")
+            .update(payloadFull)
+            .eq("id", clienteId)
+            .select("id, status, motivo_bloqueio");
+
+        if (error) {
+            const payloadMid = novoStatus === "Bloqueado"
+                ? { status: "Bloqueado", motivo_bloqueio: motivo, updated_at: agoraIso }
+                : { status: "Ativo", motivo_bloqueio: null, updated_at: agoraIso };
+            const retry1 = await sb
+                .from("ceramicas")
+                .update(payloadMid)
+                .eq("id", clienteId)
+                .select("id, status");
+            data = retry1.data;
+            error = retry1.error;
+        }
+
+        if (error) {
+            const retry2 = await sb
+                .from("ceramicas")
+                .update({ status: novoStatus })
+                .eq("id", clienteId)
+                .select("id, status");
+            data = retry2.data;
+            error = retry2.error;
+        }
+
+        if (error) {
+            return { ok: false, error: error.message || String(error) };
+        }
+
+        // CRÍTICO: PostgREST retorna data=[] com error=null quando RLS bloqueia o UPDATE!
+        if (!Array.isArray(data) || data.length === 0) {
+            return {
+                ok: false,
+                authExpired: true,
+                error: "O banco de dados recusou a alteração (0 linhas atualizadas). Sua sessão Master Admin precisa ser renovada ou o SQL atualizado precisa ser executado no Supabase."
+            };
+        }
+
+        return { ok: true, row: data[0] };
+    } catch (err) {
+        console.error("[Supabase] Erro ao atualizar status da cerâmica:", err);
+        return { ok: false, error: err.message || String(err) };
+    }
+}
+
 async function confirmarBloqueioCliente(e) {
     e.preventDefault();
     const clienteId = $("bloqClienteId").value;
@@ -1002,67 +1119,54 @@ async function confirmarBloqueioCliente(e) {
     const target = clients.find(c => c.id === clienteId);
     if (!target) return;
 
-    const agoraIso = new Date().toISOString();
+    const submitBtn = e.target?.querySelector('button[type="submit"]');
+    const oldBtnHtml = submitBtn ? submitBtn.innerHTML : "";
+    if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Bloqueando...</span>`;
+    }
 
-    // 1. Persiste o bloqueio no Supabase PRIMEIRO (fonte de verdade)
-    let dbError = null;
     try {
-        let { error } = await sb
-            .from("ceramicas")
-            .update({
-                status: "Bloqueado",
-                motivo_bloqueio: motivo,
-                bloqueado_em: agoraIso,
-                updated_at: agoraIso
-            })
-            .eq("id", clienteId);
+        // 1. Persiste o bloqueio no Supabase PRIMEIRO (com confirmação real de linha afetada)
+        const res = await persistirStatusCeramicaSupabase(clienteId, "Bloqueado", motivo);
 
-        if (error) {
-            // Fallback caso a coluna bloqueado_em ainda não exista no banco
-            const retry1 = await sb
-                .from("ceramicas")
-                .update({ status: "Bloqueado", motivo_bloqueio: motivo, updated_at: agoraIso })
-                .eq("id", clienteId);
-            error = retry1.error;
+        if (!res.ok) {
+            if (res.authExpired) {
+                fecharModalAdmin("modalBloquearCliente", null);
+                exigirReloginAdmin(`Não foi possível bloquear "${target.nome}".\n\n${res.error}\n\nFaça login novamente no Painel Master e tente de novo.`);
+            } else {
+                alert(`Falha ao gravar o bloqueio no banco de dados (Supabase):\n${res.error}`);
+            }
+            return;
         }
-        if (error) {
-            // Fallback caso a coluna motivo_bloqueio ainda não exista no banco
-            const retry2 = await sb
-                .from("ceramicas")
-                .update({ status: "Bloqueado" })
-                .eq("id", clienteId);
-            error = retry2.error;
+
+        const agoraIso = new Date().toISOString();
+
+        // 2. Atualiza estado local e dispara notificação imediata
+        target.status = "Bloqueado";
+        target.motivoBloqueio = motivo;
+        target.bloqueadoEm = agoraIso;
+        saveClients(clients);
+
+        const motivosMap = JSON.parse(localStorage.getItem("thermolink_motivos_bloqueio") || "{}");
+        motivosMap[clienteId] = motivo;
+        if (target.username) motivosMap[target.username.toLowerCase()] = motivo;
+        localStorage.setItem("thermolink_motivos_bloqueio", JSON.stringify(motivosMap));
+
+        // Notifica imediatamente todas as abas/sessões abertas
+        notificarAlteracaoBloqueio(clienteId, target.username, "Bloqueado", motivo);
+
+        fecharModalAdmin("modalBloquearCliente", null);
+        renderTabelaClientes();
+        renderDashboardGeral();
+
+        alert(`Cerâmica "${target.nome}" foi BLOQUEADA imediatamente.\n\nMotivo configurado:\n"${motivo}"\n\nTodos os usuários vinculados perderam acesso aos fornos, gráficos, relatórios e API até que o acesso seja liberado.`);
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = oldBtnHtml;
         }
-        if (error) dbError = error;
-    } catch (err) {
-        dbError = err;
-        console.error("[Supabase] Erro ao bloquear cerâmica:", err);
     }
-
-    if (dbError) {
-        alert(`Falha ao gravar o bloqueio no banco de dados (Supabase):\n${dbError.message || dbError}\n\nFaça login novamente no painel Master ou verifique a conexão antes de tentar novamente.`);
-        return;
-    }
-
-    // 2. Atualiza estado local e dispara notificação imediata
-    target.status = "Bloqueado";
-    target.motivoBloqueio = motivo;
-    target.bloqueadoEm = agoraIso;
-    saveClients(clients);
-
-    const motivosMap = JSON.parse(localStorage.getItem("thermolink_motivos_bloqueio") || "{}");
-    motivosMap[clienteId] = motivo;
-    if (target.username) motivosMap[target.username.toLowerCase()] = motivo;
-    localStorage.setItem("thermolink_motivos_bloqueio", JSON.stringify(motivosMap));
-
-    // Notifica imediatamente todas as abas/sessões abertas
-    notificarAlteracaoBloqueio(clienteId, target.username, "Bloqueado", motivo);
-
-    fecharModalAdmin("modalBloquearCliente", null);
-    renderTabelaClientes();
-    renderDashboardGeral();
-
-    alert(`Cerâmica "${target.nome}" foi BLOQUEADA imediatamente.\n\nMotivo configurado:\n"${motivo}"\n\nTodos os usuários vinculados perderam acesso aos fornos, gráficos, relatórios e API até que o acesso seja liberado.`);
 }
 
 async function desbloquearCliente(clienteId) {
@@ -1070,43 +1174,15 @@ async function desbloquearCliente(clienteId) {
     const target = clients.find(c => c.id === clienteId);
     if (!target) return;
 
-    const agoraIso = new Date().toISOString();
+    // 1. Persiste a liberação no Supabase PRIMEIRO (com confirmação real de linha afetada)
+    const res = await persistirStatusCeramicaSupabase(clienteId, "Ativo", null);
 
-    // 1. Persiste a liberação no Supabase PRIMEIRO
-    let dbError = null;
-    try {
-        let { error } = await sb
-            .from("ceramicas")
-            .update({
-                status: "Ativo",
-                motivo_bloqueio: null,
-                bloqueado_em: null,
-                updated_at: agoraIso
-            })
-            .eq("id", clienteId);
-
-        if (error) {
-            const retry1 = await sb
-                .from("ceramicas")
-                .update({ status: "Ativo", motivo_bloqueio: null, updated_at: agoraIso })
-                .eq("id", clienteId);
-            error = retry1.error;
+    if (!res.ok) {
+        if (res.authExpired) {
+            exigirReloginAdmin(`Não foi possível liberar "${target.nome}".\n\n${res.error}\n\nFaça login novamente no Painel Master e tente de novo.`);
+        } else {
+            alert(`Falha ao liberar o acesso no banco de dados (Supabase):\n${res.error}`);
         }
-        if (error) {
-            const retry2 = await sb
-                .from("ceramicas")
-                .update({ status: "Ativo" })
-                .eq("id", clienteId);
-            error = retry2.error;
-        }
-        if (error) dbError = error;
-    } catch (err) {
-        dbError = err;
-        console.error("[Supabase] Erro ao desbloquear cerâmica:", err);
-    }
-
-    if (dbError) {
-        alert(`Falha ao liberar o acesso no banco de dados (Supabase):\n${dbError.message || dbError}`);
         return;
     }
 
@@ -3064,6 +3140,7 @@ async function sincronizarVersoesFirmwareDispositivos(forcar = false) {
     try {
         await carregarUltimaReleaseGithub();
         await carregarDadosSupabase();
+    await carregarEstatisticasRetencaoAdmin();
         renderListaVersoesFirmware();
     } finally {
         if (icon) icon.classList.remove("fa-spin");
@@ -3195,6 +3272,7 @@ async function sincronizarDadosAdmin() {
     if (icon) icon.classList.add("fa-spin");
     
     await carregarDadosSupabase();
+    await carregarEstatisticasRetencaoAdmin();
 
     setTimeout(() => {
         if (icon) icon.classList.remove("fa-spin");
@@ -3222,6 +3300,7 @@ function inicializarPainelMaster() {
     // Sincroniza em background com o Supabase
     carregarUltimaReleaseGithub();
     carregarDadosSupabase();
+    carregarEstatisticasRetencaoAdmin();
 
     // Polling a cada 20 segundos para manter dados atualizados se painel aberto
     if (adminState.syncInterval) clearInterval(adminState.syncInterval);
@@ -7076,3 +7155,265 @@ function abrirModalNovoContatoParaCeramicaAtiva() {
 
 // Substituição robusta de enviarRelatorioCaldasWhatsapp integrada com os contatos
 var oldEnviarFunc = 'function enviarRelatorioCaldasWhatsapp() {';
+
+// ==============================================================================
+// RETENÇÃO & LIMPEZA DE LEITURAS ANTIGAS DO BANCO DE DADOS (SUPABASE)
+// ==============================================================================
+
+let _retencaoUltimasStats = null;
+
+function formatarNumeroBr(val) {
+    const n = Number(val || 0);
+    return Number.isFinite(n) ? n.toLocaleString("pt-BR") : "0";
+}
+
+function formatarDataCurtaBr(iso) {
+    if (!iso) return "--/--/----";
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return "--/--/----";
+    return d.toLocaleDateString("pt-BR");
+}
+
+function formatarDataHoraBr(iso) {
+    if (!iso) return "Nunca executada";
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return "Nunca executada";
+    return d.toLocaleString("pt-BR", {
+        day: "2-digit", month: "2-digit", year: "numeric",
+        hour: "2-digit", minute: "2-digit"
+    });
+}
+
+function setRetencaoFeedback(msg, tipo = "info") {
+    const el = $("retencaoFeedbackMsg");
+    if (!el) return;
+    if (!msg) {
+        el.style.display = "none";
+        el.textContent = "";
+        return;
+    }
+    const cores = { info: "#94a3b8", success: "#34d399", warning: "#fbbf24", error: "#fb7185" };
+    el.style.display = "block";
+    el.style.color = cores[tipo] || cores.info;
+    el.innerHTML = msg;
+}
+
+async function carregarEstatisticasRetencaoAdmin(mesesSimulados = null) {
+    if (!$("panelRetencaoBanco")) return;
+
+    const icon = $("retencaoRefreshIcon");
+    if (icon) icon.classList.add("fa-spin");
+
+    try {
+        const params = {};
+        if (mesesSimulados !== null && mesesSimulados !== undefined) {
+            params.p_meses = Number(mesesSimulados);
+        }
+
+        const { data, error } = await sb.rpc("fn_admin_estatisticas_retencao", params);
+
+        if (error) {
+            const code = String(error.code || "");
+            const msg = String(error.message || "");
+            if (code === "PGRST202" || code === "42883" || msg.includes("fn_admin_estatisticas_retencao")) {
+                setRetencaoFeedback(
+                    `<i class="fa-solid fa-circle-info"></i> Execute o arquivo <b>thermolink_bloqueio_efetivo.sql</b> no SQL Editor do Supabase para ativar o controle de retenção e limpeza.`,
+                    "warning"
+                );
+            } else if (code === "42501") {
+                setRetencaoFeedback(
+                    `<i class="fa-solid fa-lock"></i> Faça login novamente no Painel Master para consultar as estatísticas de retenção.`,
+                    "warning"
+                );
+            } else {
+                setRetencaoFeedback(`Erro ao consultar retenção: ${escapeHtml(msg)}`, "error");
+            }
+            return;
+        }
+
+        const stats = Array.isArray(data) && data.length > 0 ? data[0] : null;
+        if (!stats) return;
+
+        _retencaoUltimasStats = stats;
+
+        // Se foi carga inicial (sem simulação explícita), sincroniza o select e checkbox com o salvo no banco
+        if (mesesSimulados === null) {
+            const sel = $("retencaoSelectMeses");
+            if (sel && stats.meses_configurados) {
+                sel.value = String(stats.meses_configurados);
+            }
+            const chk = $("retencaoAutoCheck");
+            if (chk) {
+                chk.checked = Boolean(stats.limpeza_automatica);
+            }
+        }
+
+        if ($("retencaoTamanhoVal")) $("retencaoTamanhoVal").textContent = stats.tamanho_tabela_leituras || "--";
+        if ($("retencaoTotalLeituras")) $("retencaoTotalLeituras").textContent = formatarNumeroBr(stats.total_leituras);
+        if ($("retencaoPeriodoLeituras")) {
+            $("retencaoPeriodoLeituras").textContent = stats.leitura_mais_antiga
+                ? `Desde ${formatarDataCurtaBr(stats.leitura_mais_antiga)} até ${formatarDataCurtaBr(stats.leitura_mais_recente)}`
+                : "Nenhuma leitura registrada";
+        }
+        if ($("retencaoAExcluir")) $("retencaoAExcluir").textContent = formatarNumeroBr(stats.leituras_a_excluir);
+        if ($("retencaoDataCorte")) {
+            $("retencaoDataCorte").textContent = `Anteriores a ${formatarDataCurtaBr(stats.data_corte)} (${stats.meses_simulados} ${stats.meses_simulados === 1 ? "mês" : "meses"})`;
+        }
+        if ($("retencaoPoliticaAtual")) {
+            const m = stats.meses_configurados || 2;
+            $("retencaoPoliticaAtual").textContent = m === 1 ? "Último 1 mês" : `Últimos ${m} meses`;
+        }
+        if ($("retencaoStatusAuto")) {
+            $("retencaoStatusAuto").textContent = stats.limpeza_automatica
+                ? "Limpeza automática: Ativa"
+                : "Limpeza automática: Manual";
+            $("retencaoStatusAuto").style.color = stats.limpeza_automatica ? "#34d399" : "#fbbf24";
+        }
+        if ($("retencaoUltimaLimpeza")) $("retencaoUltimaLimpeza").textContent = formatarDataHoraBr(stats.ultima_limpeza_em);
+        if ($("retencaoUltimoTotal")) {
+            $("retencaoUltimoTotal").textContent = `${formatarNumeroBr(stats.ultimo_total_excluido)} registros removidos`;
+        }
+
+        setRetencaoFeedback("");
+    } catch (err) {
+        console.warn("[Retenção Admin] Erro ao carregar estatísticas:", err);
+    } finally {
+        if (icon) setTimeout(() => icon.classList.remove("fa-spin"), 350);
+    }
+}
+
+function aoAlterarPeriodoRetencaoAdmin() {
+    const meses = parseInt($("retencaoSelectMeses")?.value || "2", 10);
+    carregarEstatisticasRetencaoAdmin(meses);
+}
+
+async function salvarPoliticaRetencaoAdmin() {
+    const meses = parseInt($("retencaoSelectMeses")?.value || "2", 10);
+    const auto = Boolean($("retencaoAutoCheck")?.checked);
+    const btn = $("btnSalvarRetencao");
+    const oldHtml = btn ? btn.innerHTML : "";
+
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Salvando...</span>`;
+    }
+
+    try {
+        const { data, error } = await sb.rpc("fn_admin_salvar_config_retencao", {
+            p_meses: meses,
+            p_auto: auto
+        });
+
+        if (error) {
+            if (String(error.code || "") === "42501") {
+                exigirReloginAdmin("Sua sessão Master Admin expirou. Faça login novamente para salvar a política de retenção.");
+                return;
+            }
+            alert(`Erro ao salvar política de retenção:\n${error.message || error}`);
+            return;
+        }
+
+        setRetencaoFeedback(
+            `<i class="fa-solid fa-circle-check"></i> Política salva: manter leituras dos últimos <b>${meses} ${meses === 1 ? "mês" : "meses"}</b> (${auto ? "limpeza automática diária ativada" : "modo manual"}).`,
+            "success"
+        );
+        await carregarEstatisticasRetencaoAdmin(meses);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = oldHtml;
+        }
+    }
+}
+
+async function executarLimpezaLeiturasAdmin() {
+    const meses = parseInt($("retencaoSelectMeses")?.value || "2", 10);
+    const labelMeses = meses === 1 ? "1 mês" : `${meses} meses`;
+
+    // Atualiza prévia antes de confirmar
+    await carregarEstatisticasRetencaoAdmin(meses);
+    const qtdPrevista = Number(_retencaoUltimasStats?.leituras_a_excluir || 0);
+    const dataCorteStr = formatarDataCurtaBr(_retencaoUltimasStats?.data_corte);
+
+    if (qtdPrevista === 0) {
+        setRetencaoFeedback(
+            `<i class="fa-solid fa-circle-check"></i> Nenhuma leitura mais antiga que <b>${labelMeses}</b> (antes de ${dataCorteStr}) encontrada para excluir.`,
+            "success"
+        );
+        alert(`O banco já está limpo! Não existem leituras anteriores a ${dataCorteStr} (mais antigas que ${labelMeses}).`);
+        return;
+    }
+
+    const confirmou = confirm(
+        `CONFIRMAR LIMPEZA DO BANCO DE DADOS\n\n` +
+        `• Período mantido: últimos ${labelMeses}\n` +
+        `• Data de corte: anteriores a ${dataCorteStr}\n` +
+        `• Registros a excluir: ${formatarNumeroBr(qtdPrevista)} leituras antigas\n\n` +
+        `As leituras dos últimos ${labelMeses} serão mantidas intactas.\nDeseja continuar?`
+    );
+    if (!confirmou) return;
+
+    const btn = $("btnLimparLeiturasAgora");
+    const oldHtml = btn ? btn.innerHTML : "";
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Limpando banco...</span>`;
+    }
+
+    let totalExcluidas = 0;
+    let lotes = 0;
+
+    try {
+        while (lotes < 40) {
+            lotes++;
+            const { data, error } = await sb.rpc("fn_admin_limpar_leituras_antigas", {
+                p_meses: meses,
+                p_limite_lote: 50000
+            });
+
+            if (error) {
+                if (String(error.code || "") === "42501") {
+                    exigirReloginAdmin("Sua sessão Master Admin expirou. Faça login novamente para executar a limpeza.");
+                    return;
+                }
+                throw error;
+            }
+
+            const res = Array.isArray(data) && data.length > 0 ? data[0] : null;
+            if (!res) break;
+
+            const apagadasLote = Number(res.excluidas || 0);
+            const restantes = Number(res.restantes_antigas || 0);
+            totalExcluidas += apagadasLote;
+
+            setRetencaoFeedback(
+                `<i class="fa-solid fa-spinner fa-spin"></i> Removidas <b>${formatarNumeroBr(totalExcluidas)}</b> leituras antigas (restantes: ${formatarNumeroBr(restantes)})...`,
+                "info"
+            );
+
+            if (restantes <= 0 || apagadasLote === 0) {
+                break;
+            }
+        }
+
+        // Salva também a política selecionada para manter consistência
+        const auto = Boolean($("retencaoAutoCheck")?.checked);
+        await sb.rpc("fn_admin_salvar_config_retencao", { p_meses: meses, p_auto: auto }).catch(() => {});
+
+        await carregarEstatisticasRetencaoAdmin(meses);
+        setRetencaoFeedback(
+            `<i class="fa-solid fa-circle-check"></i> Limpeza concluída! <b>${formatarNumeroBr(totalExcluidas)}</b> leituras anteriores a ${dataCorteStr} foram excluídas com sucesso.`,
+            "success"
+        );
+        alert(`Limpeza concluída com sucesso!\n\nTotal excluído: ${formatarNumeroBr(totalExcluidas)} leituras mais antigas que ${labelMeses}.`);
+    } catch (err) {
+        console.error("[Retenção Admin] Erro na limpeza:", err);
+        setRetencaoFeedback(`Erro durante a limpeza: ${escapeHtml(err.message || String(err))}`, "error");
+        alert(`Erro ao limpar leituras antigas:\n${err.message || err}`);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = oldHtml;
+        }
+    }
+}
