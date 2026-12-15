@@ -5,9 +5,78 @@
 const SUPABASE_URL = "https://zawnluboujbovpgrgdcx.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_gJiVQXVjiuSPY3vHt2f8OA_CiES-4Ak";
 
-// Supabase Client
+// Absorção segura de token administrativo efêmero (Modo Suporte vindo do admin.html)
+(function absorverTokenSuporte() {
+    try {
+        const raw = localStorage.getItem("thermolink_impersonate_handoff");
+        if (!raw) return;
+        localStorage.removeItem("thermolink_impersonate_handoff");
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.token && (!parsed.expiresAt || Date.now() <= parsed.expiresAt)) {
+            sessionStorage.setItem("thermolink_support_admin_token", parsed.token);
+        }
+    } catch (e) {}
+})();
+
+function isStatusBloqueado(status) {
+    if (!status) return false;
+    const s = String(status).trim().toLowerCase();
+    return s === "bloqueado" || s === "suspenso" || s === "inativo" || s === "desativado";
+}
+
+function isModoSuporteAutorizado(user) {
+    if (!user || !user.isImpersonateMode) return false;
+    return Boolean(
+        sessionStorage.getItem("thermolink_support_admin_token") ||
+        sessionStorage.getItem("thermolink_master_auth") === "authenticated"
+    );
+}
+
+function isUsuarioBloqueado(userArg) {
+    const user = userArg !== undefined ? userArg : (typeof state !== "undefined" ? state.currentUser : null);
+    if (!user) return false;
+    if (user.role === "admin" && String(user.username || "").toLowerCase() === "admin") return false;
+    if (isModoSuporteAutorizado(user)) return false;
+    if (typeof state !== "undefined" && state.isAccessBlocked) return true;
+    return isStatusBloqueado(user.status);
+}
+
+function requisicaoPermitidaQuandoBloqueado(urlStr, method) {
+    const m = String(method || "GET").toUpperCase();
+    const u = String(urlStr || "");
+    // Permite exclusivamente checar o status da cerâmica para detectar liberação
+    if (m === "POST" && u.includes("/rest/v1/rpc/fn_verificar_status_ceramica")) return true;
+    if (m === "GET" && u.includes("/rest/v1/ceramicas")) return true;
+    return false;
+}
+
+// Supabase Client com guardião de API integrado (impede chamadas diretas quando bloqueado)
 const { createClient } = window.supabase;
-const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    global: {
+        fetch: (url, options = {}) => {
+            const method = (options && options.method) || "GET";
+            if (isUsuarioBloqueado() && !requisicaoPermitidaQuandoBloqueado(url, method)) {
+                console.warn("[ThermoLink Security] Requisição bloqueada (cerâmica suspensa):", method, url);
+                return Promise.resolve(new Response(
+                    JSON.stringify({
+                        error: "ACCESS_BLOCKED",
+                        message: "Acesso bloqueado pela administração da ThermoLink."
+                    }),
+                    { status: 403, headers: { "Content-Type": "application/json" } }
+                ));
+            }
+
+            const headers = new Headers((options && options.headers) || {});
+            const adminToken = sessionStorage.getItem("thermolink_support_admin_token");
+            const curUser = (typeof state !== "undefined") ? state.currentUser : null;
+            if (adminToken && curUser && (curUser.role === "admin" || isModoSuporteAutorizado(curUser))) {
+                headers.set("x-thermolink-admin-token", adminToken);
+            }
+            return fetch(url, { ...options, headers });
+        }
+    }
+});
 const DEFAULT_USERS = [
     { username: "admin", password: "thermolink2026", name: "Administrador ThermoLink", role: "admin" },
     { username: "ceramica", password: "forno2026", name: "Cerâmica São José", role: "client", ceramicaId: "cli_1" },
@@ -54,7 +123,10 @@ const state = {
     currentDetailHistory: [],
     currentAnalysisRawHistory: [],
     currentAnalysisFilteredHistory: [],
-    isPolling: false
+    currentCaldasAnalise: null,
+    isPolling: false,
+    isAccessBlocked: false,
+    isCheckingAccess: false
 };
 
 const $ = (id) => document.getElementById(id);
@@ -214,6 +286,7 @@ const AccessTelemetry = {
     async registrarAcesso(user, isNovoLogin = false) {
         if (!user || !user.username) return;
         if (user.isImpersonateMode) return;
+        if (isUsuarioBloqueado(user)) return;
 
         let token = sessionStorage.getItem("thermolink_session_token");
         if (!token || isNovoLogin) {
@@ -292,14 +365,22 @@ const AccessTelemetry = {
                     }]);
             }
 
-            if (user.ceramicaId) {
-                await sb
-                    .from("ceramicas")
-                    .update({
-                        ultimo_acesso: agoraIso,
-                        total_acessos: totalAcessos
-                    })
-                    .eq("id", user.ceramicaId);
+            if (user.ceramicaId && !isUsuarioBloqueado(user)) {
+                try {
+                    const { error: rpcErr } = await sb.rpc("fn_registrar_ultimo_acesso_ceramica", {
+                        p_ceramica_id: user.ceramicaId,
+                        p_total_acessos: totalAcessos
+                    });
+                    if (rpcErr) {
+                        await sb
+                            .from("ceramicas")
+                            .update({
+                                ultimo_acesso: agoraIso,
+                                total_acessos: totalAcessos
+                            })
+                            .eq("id", user.ceramicaId);
+                    }
+                } catch (e) {}
             }
         } catch (err) {
             console.warn("[AccessTelemetry] Sincronização offline/cache:", err);
@@ -312,7 +393,7 @@ const AccessTelemetry = {
         if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
 
         this.heartbeatTimer = setInterval(async () => {
-            if (!state.currentUser || document.visibilityState === "hidden") return;
+            if (!state.currentUser || isUsuarioBloqueado() || document.visibilityState === "hidden") return;
 
             const agora = new Date().toISOString();
             try {
@@ -324,10 +405,16 @@ const AccessTelemetry = {
                 }
 
                 if (user.ceramicaId) {
-                    await sb
-                        .from("ceramicas")
-                        .update({ ultimo_acesso: agora })
-                        .eq("id", user.ceramicaId);
+                    const { error: rpcErr } = await sb.rpc("fn_registrar_ultimo_acesso_ceramica", {
+                        p_ceramica_id: user.ceramicaId,
+                        p_total_acessos: null
+                    });
+                    if (rpcErr) {
+                        await sb
+                            .from("ceramicas")
+                            .update({ ultimo_acesso: agora })
+                            .eq("id", user.ceramicaId);
+                    }
                 }
             } catch (e) {}
         }, 90000);
@@ -400,40 +487,49 @@ async function realizarLogin(e) {
     }
 
     if (found) {
-        if (found.role === "client") {
+        // Se for Master Admin logando no app, gera token administrativo para RLS
+        if (found.role === "admin" && String(found.username || "").toLowerCase() === "admin") {
             try {
-                let query = sb.from("ceramicas").select("id, nome, status, motivo_bloqueio");
-                if (found.ceramicaId && !String(found.ceramicaId).startsWith("cli_")) {
-                    query = query.eq("id", found.ceramicaId);
-                } else {
-                    query = query.ilike("username", found.username);
-                }
-                const { data: cData } = await query.maybeSingle();
-                if (cData) {
-                    if (!found.ceramicaId) found.ceramicaId = cData.id;
-                    if (cData.nome) found.name = cData.nome;
-                    if (cData.status) found.status = cData.status;
-                    if (cData.motivo_bloqueio) found.motivoBloqueio = cData.motivo_bloqueio;
+                const { data: admRpc } = await sb.rpc("fn_admin_login", {
+                    p_username: userVal,
+                    p_senha: passVal
+                });
+                if (Array.isArray(admRpc) && admRpc.length > 0 && admRpc[0].ok && admRpc[0].token) {
+                    sessionStorage.setItem("thermolink_support_admin_token", admRpc[0].token);
                 }
             } catch (e) {}
+        }
 
-            const localClients = JSON.parse(localStorage.getItem("thermolink_clients_admin") || "[]");
-            const matched = localClients.find(c => 
-                (found.ceramicaId && c.id === found.ceramicaId) || 
-                (c.username && c.username.toLowerCase() === found.username?.toLowerCase())
-            );
-            if (matched) {
-                if (!found.ceramicaId) found.ceramicaId = matched.id;
-                if (!found.name || found.name === found.username) found.name = matched.nome;
-                if (matched.status) found.status = matched.status;
-                if (matched.motivoBloqueio) found.motivoBloqueio = matched.motivoBloqueio;
+        if (found.role === "client") {
+            // Consulta SEMPRE o status real no Supabase como fonte de verdade
+            const statusServidor = await consultarStatusCeramicaServidor(found);
+            if (statusServidor && statusServidor.encontrado) {
+                if (statusServidor.id) found.ceramicaId = statusServidor.id;
+                if (statusServidor.nome) found.name = statusServidor.nome;
+                found.status = statusServidor.status || "Ativo";
+                found.motivoBloqueio = statusServidor.motivoBloqueio || null;
+            } else {
+                // Fallback offline caso o banco esteja inacessível no momento do login
+                const localClients = JSON.parse(localStorage.getItem("thermolink_clients_admin") || "[]");
+                const matched = localClients.find(c =>
+                    (found.ceramicaId && c.id === found.ceramicaId) ||
+                    (c.username && c.username.toLowerCase() === found.username?.toLowerCase())
+                );
+                if (matched) {
+                    if (!found.ceramicaId) found.ceramicaId = matched.id;
+                    if (!found.name || found.name === found.username) found.name = matched.nome;
+                    if (matched.status) found.status = matched.status;
+                    if (matched.motivoBloqueio) found.motivoBloqueio = matched.motivoBloqueio;
+                }
             }
 
-            const motivosMap = JSON.parse(localStorage.getItem("thermolink_motivos_bloqueio") || "{}");
-            if (found.ceramicaId && motivosMap[found.ceramicaId]) {
-                found.motivoBloqueio = motivosMap[found.ceramicaId];
-            } else if (found.username && motivosMap[found.username.toLowerCase()]) {
-                found.motivoBloqueio = motivosMap[found.username.toLowerCase()];
+            if (isStatusBloqueado(found.status) && !found.motivoBloqueio) {
+                const motivosMap = JSON.parse(localStorage.getItem("thermolink_motivos_bloqueio") || "{}");
+                if (found.ceramicaId && motivosMap[found.ceramicaId]) {
+                    found.motivoBloqueio = motivosMap[found.ceramicaId];
+                } else if (found.username && motivosMap[found.username.toLowerCase()]) {
+                    found.motivoBloqueio = motivosMap[found.username.toLowerCase()];
+                }
             }
 
             if (!found.ceramicaId && found.username === "ceramica") {
@@ -458,85 +554,533 @@ async function realizarLogin(e) {
         }
 
         iniciarPainelUsuario(sessao, false);
-        AccessTelemetry.registrarAcesso(sessao, true);
+        if (!isStatusBloqueado(sessao.status)) {
+            AccessTelemetry.registrarAcesso(sessao, true);
+        }
     } else {
         $("loginError").textContent = "Usuário ou senha incorretos.";
         $("loginError").classList.remove("hidden");
     }
 }
 
-function iniciarPainelUsuario(user, usarSplash = false) {
-    state.currentUser = user;
+// ==========================================================================
+// 1.1 MOTOR DE BLOQUEIO EFETIVO EM TEMPO REAL (SEM DESLOGAR O USUÁRIO)
+// ==========================================================================
 
-    // Registra sessão ativa e telemetria de acesso
-    if (sessionStorage.getItem("thermolink_session_recorded") !== user.username) {
-        sessionStorage.setItem("thermolink_session_recorded", user.username);
-        AccessTelemetry.registrarAcesso(user, false);
+async function consultarStatusCeramicaServidor(user) {
+    if (!user) return { encontrado: false, offline: false };
+    const cid = user.ceramicaId || null;
+    const username = user.username || null;
+    if (!cid && !username) return { encontrado: false, offline: false };
+
+    try {
+        // 1. Tenta via RPC dedicada fn_verificar_status_ceramica
+        const { data: rpcData, error: rpcErr } = await sb.rpc("fn_verificar_status_ceramica", {
+            p_ceramica_id: cid,
+            p_username: username
+        });
+        if (!rpcErr && Array.isArray(rpcData) && rpcData.length > 0) {
+            const row = rpcData[0];
+            return {
+                encontrado: true,
+                offline: false,
+                id: row.id,
+                nome: row.nome,
+                status: row.status || "Ativo",
+                motivoBloqueio: row.motivo_bloqueio || null
+            };
+        }
+    } catch (e) {}
+
+    try {
+        // 2. Consulta direta em public.ceramicas (primeiro por id, depois por username)
+        let row = null;
+        if (cid) {
+            const { data, error } = await sb
+                .from("ceramicas")
+                .select("id, nome, status, motivo_bloqueio")
+                .eq("id", cid)
+                .maybeSingle();
+            if (!error && data) row = data;
+        }
+        if (!row && username) {
+            const { data, error } = await sb
+                .from("ceramicas")
+                .select("id, nome, status, motivo_bloqueio")
+                .ilike("username", username)
+                .maybeSingle();
+            if (!error && data) row = data;
+        }
+        if (row) {
+            return {
+                encontrado: true,
+                offline: false,
+                id: row.id,
+                nome: row.nome,
+                status: row.status || "Ativo",
+                motivoBloqueio: row.motivo_bloqueio || null
+            };
+        }
+        return { encontrado: false, offline: false };
+    } catch (err) {
+        return { encontrado: false, offline: true, error: err };
+    }
+}
+
+function sincronizarStatusSessaoLocal(status, motivoBloqueio) {
+    if (!state.currentUser) return;
+    state.currentUser.status = status;
+    state.currentUser.motivoBloqueio = motivoBloqueio || null;
+
+    const saved = localStorage.getItem("thermolink_active_session");
+    if (saved) {
+        try {
+            const parsed = JSON.parse(saved);
+            parsed.status = status;
+            parsed.motivoBloqueio = motivoBloqueio || null;
+            if (state.currentUser.ceramicaId) parsed.ceramicaId = state.currentUser.ceramicaId;
+            if (state.currentUser.name) parsed.name = state.currentUser.name;
+            localStorage.setItem("thermolink_active_session", JSON.stringify(parsed));
+        } catch (e) {}
+    }
+}
+
+function bloquearSeSuspenso() {
+    if (!isUsuarioBloqueado()) return false;
+    ativarBloqueioEfetivo(state.currentUser?.motivoBloqueio, "guard");
+    return true;
+}
+
+window.isUsuarioBloqueado = isUsuarioBloqueado;
+window.bloquearSeSuspenso = bloquearSeSuspenso;
+
+function neutralizarUrlProtegida() {
+    try {
+        if (window.location.search || window.location.hash) {
+            history.replaceState(null, "", window.location.pathname);
+        }
+    } catch (e) {}
+}
+
+function destruirTodosGraficosProtegidos() {
+    try {
+        if (state.mainChart) { state.mainChart.destroy(); state.mainChart = null; }
+    } catch (e) {}
+    try {
+        if (state.analysisChart) { state.analysisChart.destroy(); state.analysisChart = null; }
+    } catch (e) {}
+    try {
+        if (state.landscapeChart) { state.landscapeChart.destroy(); state.landscapeChart = null; }
+    } catch (e) {}
+    try {
+        if (state.miniCharts && typeof state.miniCharts.forEach === "function") {
+            state.miniCharts.forEach(ch => { try { ch?.destroy?.(); } catch (e) {} });
+            state.miniCharts.clear();
+        }
+    } catch (e) {}
+    try {
+        if (typeof historicoFornoChartInstance !== "undefined" && historicoFornoChartInstance) {
+            historicoFornoChartInstance.destroy();
+            historicoFornoChartInstance = null;
+        }
+    } catch (e) {}
+    try {
+        if (typeof historicoDiaChartInstance !== "undefined" && historicoDiaChartInstance) {
+            historicoDiaChartInstance.destroy();
+            historicoDiaChartInstance = null;
+        }
+    } catch (e) {}
+}
+
+function limparPainelBloqueado() {
+    // 1. Destroi todos os gráficos carregados na interface
+    destruirTodosGraficosProtegidos();
+
+    // 2. Cancela requisições em andamento e timers de dados/setpoints
+    try {
+        if (typeof historicoActiveRequestId !== "undefined") historicoActiveRequestId++;
+    } catch (e) {}
+    if (window._setpointPollingTimer) {
+        clearInterval(window._setpointPollingTimer);
+        window._setpointPollingTimer = null;
     }
 
-    // Sincroniza status de bloqueio e motivo mais recente
-    if (user.role !== "admin" && !user.isImpersonateMode) {
-        const clientsAdmin = JSON.parse(localStorage.getItem("thermolink_clients_admin") || "[]");
-        const clientRecord = clientsAdmin.find(c => 
-            (user.ceramicaId && c.id === user.ceramicaId) || 
-            (c.username && c.username.toLowerCase() === user.username?.toLowerCase())
-        );
-        if (clientRecord) {
-            if (clientRecord.status) user.status = clientRecord.status;
-            if (clientRecord.motivoBloqueio) user.motivoBloqueio = clientRecord.motivoBloqueio;
-        }
-
-        const motivosMap = JSON.parse(localStorage.getItem("thermolink_motivos_bloqueio") || "{}");
-        if (user.ceramicaId && motivosMap[user.ceramicaId]) {
-            user.motivoBloqueio = motivosMap[user.ceramicaId];
-        } else if (user.username && motivosMap[user.username.toLowerCase()]) {
-            user.motivoBloqueio = motivosMap[user.username.toLowerCase()];
-        }
+    // 3. Encerra subsistemas protegidos (Setpoints, Push/Alertas e Motor de Alarme Local)
+    if (window.ThermoSetpoints && typeof window.ThermoSetpoints.encerrar === "function") {
+        window.ThermoSetpoints.encerrar();
+    }
+    if (window.ThermoPush && typeof window.ThermoPush.pararPorBloqueio === "function") {
+        window.ThermoPush.pararPorBloqueio();
+    }
+    if (window.ThermoAlertas && typeof window.ThermoAlertas.pararPorBloqueio === "function") {
+        window.ThermoAlertas.pararPorBloqueio();
     }
 
-    $("loginScreen").classList.add("hidden");
+    // 4. Purga integralmente os dados protegidos em memória e cache local
+    state.ovens = [];
+    state.readings = new Map();
+    state.selectedModule = null;
+    state.analysisModule = null;
+    state.isLandscapeOpen = false;
+    state.currentDetailHistory = [];
+    state.currentAnalysisRawHistory = [];
+    state.currentAnalysisFilteredHistory = [];
+    state.currentCaldasAnalise = null;
+    state.allowedSerials = [];
+    state.allowedDeviceIds = [];
+    state.clientDevices = [];
+    state.historicoFornoSelecionado = null;
+    state.historicoLeiturasAtuais = [];
+    if (state.historicoGruposPorDia && typeof state.historicoGruposPorDia.clear === "function") {
+        state.historicoGruposPorDia.clear();
+    }
+    try {
+        if (typeof historicoCachePorModulo !== "undefined" && historicoCachePorModulo) {
+            historicoCachePorModulo.clear();
+        }
+    } catch (e) {}
+    try {
+        localStorage.removeItem("thermolink_setpoints_cache");
+    } catch (e) {}
 
-    const abrirApp = () => {
-        $("splashScreen").classList.add("hidden");
-        $("mainApp").classList.remove("hidden");
+    // Sai do modo tela cheia se estiver ativo
+    if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+    }
 
+    // 5. Purga todos os containers de DOM que contenham telemetria, gráficos, relatórios ou histórico
+    const setHtml = (id, html) => { const el = $(id); if (el) el.innerHTML = html; };
+    const setText = (id, txt) => { const el = $(id); if (el) el.textContent = txt; };
+
+    setHtml("listaFornos", "");
+    setText("statOnlineCount", "0 Fornos");
+
+    setText("anLiveTitle", "--");
+    setText("anLiveStatusText", "BLOQUEADO");
+    setText("anLiveC1", "-- °C");
+    setText("anLiveC2", "-- °C");
+    setText("anLiveDelta", "-- °C");
+    setText("anStatMax", "-- °C");
+    setText("anStatMin", "-- °C");
+    setText("anStatAvg", "-- °C");
+    setText("anStatCount", "--");
+    setText("anStatCountPill", "0 leituras");
+    setText("anReadoutTime", "--:--:--");
+    setText("anReadoutC1", "-- °C");
+    setText("anReadoutC2", "-- °C");
+    setText("anReadoutDelta", "--");
+    setText("userChartReadoutBadge", "Acesso bloqueado");
+    setHtml("userCaldasTableBody", "");
+    setHtml("anTableBody", "");
+    setText("userRawCountBadge", "0 leituras");
+    setText("quickSpDisplay", "SP1: -- | SP2: --");
+    setHtml("modalSpContentArea", "");
+
+    setHtml("histOvensSelectorGrid", "");
+    setHtml("listaQueimasHistorico", "");
+    setHtml("histRawTableBody", "");
+    setHtml("histDaySummaryList", "");
+    setText("histReadoutTime", "--");
+    setText("histReadoutC1", "-- °C");
+    setText("histReadoutC2", "-- °C");
+    setText("histReadoutDelta", "-- °C");
+    setText("histDayMaxVal", "-- °C");
+    setText("histDayAvgVal", "-- °C");
+    setText("histDayMinVal", "-- °C");
+
+    setText("landFornoTitle", "--");
+    setText("landReadoutTime", "--");
+    setText("landReadoutC1", "C1: -- °C");
+    setText("landReadoutC2", "C2: -- °C");
+    setText("landReadoutDelta", "ΔT: --");
+    setText("landStatPico", "-- °C");
+    setText("landStatMin", "-- °C");
+    setText("landStatAvg", "-- °C");
+    setText("landStatCount", "--");
+
+    // 6. Oculta todas as telas protegidas, modais e controles de navegação
+    ["screenFornos", "screenAnaliseForno", "screenHistoricoQueimas", "screenConfig", "modalGraficoLandscape", "modalSetpoints", "headerBackBtn"].forEach(id => {
+        const el = $(id);
+        if (el) {
+            el.classList.add("hidden");
+            el.classList.remove("active");
+        }
+    });
+
+    const modalCalda = $("modalEditarCaldaUsuario");
+    if (modalCalda) {
+        modalCalda.style.display = "none";
+        modalCalda.classList.add("hidden");
+    }
+
+    const bottomNav = document.querySelector(".bottom-tab-bar");
+    if (bottomNav) bottomNav.classList.add("hidden");
+
+    const headerRight = document.querySelector(".mobile-header .header-right");
+    if (headerRight) headerRight.classList.add("hidden");
+
+    if ($("headerTitle")) $("headerTitle").textContent = "Acesso Bloqueado";
+    updateLivePill(false);
+    neutralizarUrlProtegida();
+}
+
+function ativarBloqueioEfetivo(motivoOpcional, origem = "server") {
+    if (!state.currentUser) return;
+    if (state.currentUser.role === "admin" && String(state.currentUser.username || "").toLowerCase() === "admin") return;
+    if (isModoSuporteAutorizado(state.currentUser)) return;
+
+    const motivoFinal = motivoOpcional
+        || state.currentUser.motivoBloqueio
+        || "Acesso temporariamente bloqueado pela administração do sistema. Entre em contato com o suporte da ThermoLink para liberação.";
+
+    state.isAccessBlocked = true;
+    sincronizarStatusSessaoLocal("Bloqueado", motivoFinal);
+
+    // Purga imediatamente todos os dados, gráficos e telas protegidas (sem deslogar!)
+    limparPainelBloqueado();
+
+    // Garante que o container principal esteja visível com o overlay de bloqueio travado
+    $("splashScreen")?.classList.add("hidden");
+    $("loginScreen")?.classList.add("hidden");
+    $("mainApp")?.classList.remove("hidden");
+
+    const overlay = $("clientBlockedOverlay");
+    if (overlay) {
+        if ($("clientBlockedCeramicaNome")) {
+            $("clientBlockedCeramicaNome").textContent = state.currentUser.name || state.currentUser.username || "Cerâmica Cliente";
+        }
+        if ($("clientBlockedUserText")) {
+            $("clientBlockedUserText").textContent = `Sessão ativa: ${state.currentUser.username} • Aguardando liberação`;
+        }
+        if ($("clientBlockedReasonText")) {
+            $("clientBlockedReasonText").textContent = motivoFinal;
+        }
+        overlay.classList.remove("hidden");
+        overlay.style.display = "";
+    }
+
+    // Ativa proteção anti-adulteração do DOM enquanto bloqueado
+    AccessGuard.ativarProtecaoDom();
+}
+
+function desativarBloqueioEfetivo(origem = "server") {
+    if (!state.currentUser) return;
+    const estavaBloqueado = state.isAccessBlocked || isStatusBloqueado(state.currentUser.status);
+
+    state.isAccessBlocked = false;
+    AccessGuard.desativarProtecaoDom();
+    sincronizarStatusSessaoLocal("Ativo", null);
+
+    $("clientBlockedOverlay")?.classList.add("hidden");
+
+    const bottomNav = document.querySelector(".bottom-tab-bar");
+    if (bottomNav) bottomNav.classList.remove("hidden");
+
+    const headerRight = document.querySelector(".mobile-header .header-right");
+    if (headerRight) headerRight.classList.remove("hidden");
+
+    if (estavaBloqueado) {
         voltarListaFornos();
-
-        if (user.role !== "admin" && !user.isImpersonateMode && user.status === "Bloqueado") {
-            const overlay = $("clientBlockedOverlay");
-            if (overlay) {
-                if ($("clientBlockedCeramicaNome")) {
-                    $("clientBlockedCeramicaNome").textContent = user.name || user.username || "Cerâmica Cliente";
-                }
-                if ($("clientBlockedReasonText")) {
-                    const msg = user.motivoBloqueio || "Acesso temporariamente suspenso pela administração do sistema. Entre em contato com o suporte da ThermoLink para regularização.";
-                    $("clientBlockedReasonText").textContent = msg;
-                }
-                overlay.classList.remove("hidden");
-            }
-            limparPainelBloqueado();
-            return;
-        } else {
-            $("clientBlockedOverlay")?.classList.add("hidden");
-            carregarFornosELeituras();
-            if (window.ThermoSetpoints) window.ThermoSetpoints.init();
+        carregarFornosELeituras();
+        if (window.ThermoSetpoints) window.ThermoSetpoints.init();
+        if (window.ThermoPush && typeof window.ThermoPush.retomarAposDesbloqueio === "function") {
+            window.ThermoPush.retomarAposDesbloqueio();
         }
-    };
-
-    if (usarSplash) {
-        $("splashScreen").classList.remove("hidden");
-        $("splashScreen").classList.remove("splash-out");
-        setTimeout(() => {
-            $("splashScreen").classList.add("splash-out");
-            setTimeout(abrirApp, 500);
-        }, 2500);
-    } else {
-        abrirApp();
     }
+}
+
+const AccessGuard = {
+    realtimeChannel: null,
+    pollTimer: null,
+    broadcastChannel: null,
+    domObserver: null,
+    listenersAttached: false,
+
+    iniciarMonitoramento(user) {
+        this.pararMonitoramento();
+        if (!user || (user.role === "admin" && String(user.username || "").toLowerCase() === "admin")) return;
+        if (isModoSuporteAutorizado(user)) return;
+
+        const cid = user.ceramicaId;
+        const uname = String(user.username || "").toLowerCase();
+
+        // 1. Supabase Realtime em public.ceramicas (bloqueio/liberação instantâneos em qualquer dispositivo)
+        try {
+            const channelName = `thermolink_block_guard_${cid || uname}_${Date.now()}`;
+            const filterOpts = cid
+                ? { event: "UPDATE", schema: "public", table: "ceramicas", filter: `id=eq.${cid}` }
+                : { event: "UPDATE", schema: "public", table: "ceramicas" };
+
+            this.realtimeChannel = sb
+                .channel(channelName)
+                .on("postgres_changes", filterOpts, payload => {
+                    const rec = payload.new || payload.record;
+                    if (!rec) return;
+                    const matchId = cid && rec.id && String(rec.id) === String(cid);
+                    const matchUser = uname && rec.username && String(rec.username).toLowerCase() === uname;
+                    if (!matchId && !matchUser) return;
+
+                    this.aplicarResultadoStatus(rec.status, rec.motivo_bloqueio, "realtime");
+                })
+                .subscribe();
+        } catch (e) {
+            console.warn("[AccessGuard] Realtime indisponível, mantendo polling rápido:", e);
+        }
+
+        // 2. Polling rápido contínuo (a cada 4s) para garantir detecção mesmo se o WebSocket oscilar
+        this.pollTimer = setInterval(() => {
+            if (!state.currentUser || document.visibilityState === "hidden") return;
+            this.verificarAgora("poll");
+        }, 4000);
+
+        // 3. BroadcastChannel (sincronização instantânea entre abas do mesmo navegador)
+        try {
+            if (typeof BroadcastChannel !== "undefined") {
+                this.broadcastChannel = new BroadcastChannel("thermolink_access_control");
+                this.broadcastChannel.onmessage = (evt) => {
+                    const data = evt?.data;
+                    if (!data || data.type !== "ceramica_status_change" || !state.currentUser) return;
+                    const curCid = state.currentUser.ceramicaId;
+                    const curUser = String(state.currentUser.username || "").toLowerCase();
+                    if ((curCid && data.ceramicaId === curCid) || (curUser && data.username === curUser)) {
+                        this.aplicarResultadoStatus(data.status, data.motivoBloqueio, "broadcast");
+                    }
+                };
+            }
+        } catch (e) {}
+
+        // 4. Listeners de foco, visibilidade, storage e navegação por URL/hash
+        if (!this.listenersAttached) {
+            this.listenersAttached = true;
+
+            window.addEventListener("storage", (e) => {
+                if (e.key !== "thermolink_access_control_event" || !e.newValue || !state.currentUser) return;
+                try {
+                    const data = JSON.parse(e.newValue);
+                    const curCid = state.currentUser.ceramicaId;
+                    const curUser = String(state.currentUser.username || "").toLowerCase();
+                    if ((curCid && data.ceramicaId === curCid) || (curUser && data.username === curUser)) {
+                        this.aplicarResultadoStatus(data.status, data.motivoBloqueio, "storage");
+                    }
+                } catch (err) {}
+            });
+
+            document.addEventListener("visibilitychange", () => {
+                if (document.visibilityState === "visible" && state.currentUser) {
+                    this.verificarAgora("visibility");
+                }
+            });
+
+            window.addEventListener("focus", () => {
+                if (state.currentUser) {
+                    this.verificarAgora("focus");
+                }
+            });
+
+            window.addEventListener("hashchange", () => {
+                if (isUsuarioBloqueado()) {
+                    neutralizarUrlProtegida();
+                    ativarBloqueioEfetivo(state.currentUser?.motivoBloqueio, "url");
+                }
+            });
+
+            window.addEventListener("popstate", () => {
+                if (isUsuarioBloqueado()) {
+                    neutralizarUrlProtegida();
+                    ativarBloqueioEfetivo(state.currentUser?.motivoBloqueio, "url");
+                }
+            });
+        }
+    },
+
+    async verificarAgora(origem = "poll") {
+        if (!state.currentUser) return;
+        if (state.currentUser.role === "admin" && String(state.currentUser.username || "").toLowerCase() === "admin") return;
+        if (isModoSuporteAutorizado(state.currentUser)) return;
+
+        const res = await consultarStatusCeramicaServidor(state.currentUser);
+        if (res && res.encontrado) {
+            if (res.id && !state.currentUser.ceramicaId) state.currentUser.ceramicaId = res.id;
+            if (res.nome) state.currentUser.name = res.nome;
+            this.aplicarResultadoStatus(res.status, res.motivoBloqueio, origem);
+        }
+    },
+
+    aplicarResultadoStatus(novoStatus, motivoBloqueio, origem) {
+        if (isStatusBloqueado(novoStatus)) {
+            if (!state.isAccessBlocked || state.currentUser?.motivoBloqueio !== motivoBloqueio) {
+                ativarBloqueioEfetivo(motivoBloqueio, origem);
+            }
+        } else if (novoStatus && String(novoStatus).trim().toLowerCase() === "ativo") {
+            if (state.isAccessBlocked || isStatusBloqueado(state.currentUser?.status)) {
+                desativarBloqueioEfetivo(origem);
+            }
+        }
+    },
+
+    ativarProtecaoDom() {
+        this.desativarProtecaoDom();
+        const mainApp = $("mainApp");
+        if (!mainApp || typeof MutationObserver === "undefined") return;
+
+        this.domObserver = new MutationObserver(() => {
+            if (!isUsuarioBloqueado()) return;
+            const overlay = $("clientBlockedOverlay");
+            if (overlay && (overlay.classList.contains("hidden") || overlay.style.display === "none")) {
+                overlay.classList.remove("hidden");
+                overlay.style.display = "";
+            }
+            ["screenFornos", "screenAnaliseForno", "screenHistoricoQueimas", "screenConfig", "modalGraficoLandscape", "modalSetpoints"].forEach(id => {
+                const el = $(id);
+                if (el && !el.classList.contains("hidden")) {
+                    el.classList.add("hidden");
+                }
+            });
+        });
+
+        this.domObserver.observe(mainApp, {
+            attributes: true,
+            attributeFilter: ["class", "style"],
+            subtree: true
+        });
+    },
+
+    desativarProtecaoDom() {
+        if (this.domObserver) {
+            this.domObserver.disconnect();
+            this.domObserver = null;
+        }
+    },
+
+    pararMonitoramento() {
+        this.desativarProtecaoDom();
+        if (this.pollTimer) {
+            clearInterval(this.pollTimer);
+            this.pollTimer = null;
+        }
+        if (this.realtimeChannel) {
+            try { sb.removeChannel(this.realtimeChannel); } catch (e) {}
+            this.realtimeChannel = null;
+        }
+        if (this.broadcastChannel) {
+            try { this.broadcastChannel.close(); } catch (e) {}
+            this.broadcastChannel = null;
+        }
+    }
+};
+
+function iniciarPainelUsuario(user, usarSplash = false) {
+    // Impede que usuário comum forje isImpersonateMode no localStorage sem token admin válido
+    if (user.isImpersonateMode && !isModoSuporteAutorizado(user)) {
+        user.isImpersonateMode = false;
+    }
+
+    state.currentUser = user;
+    state.isCheckingAccess = true;
 
     const impBanner = $("impersonateBanner");
     if (impBanner) {
-        if (user.isImpersonateMode) {
+        if (isModoSuporteAutorizado(user)) {
             $("impClientName").textContent = user.name || user.username;
             impBanner.classList.remove("hidden");
         } else {
@@ -548,21 +1092,74 @@ function iniciarPainelUsuario(user, usarSplash = false) {
     $("profileName").textContent = user.name || user.username;
     $("profileRole").textContent = user.role === "admin" ? "Administrador Master" : "Acesso Cliente Cerâmica";
 
-    // Hook: sincroniza o painel de notificações push com o usuário autenticado
-    if (window.ThermoPush) window.ThermoPush.onAuthChanged();
-}
+    $("loginScreen").classList.add("hidden");
 
-function limparPainelBloqueado() {
-    state.readings = new Map();
-    const grid = $("ovensGrid");
-    if (grid) {
-        grid.innerHTML = `
-            <div style="grid-column: 1 / -1; text-align: center; padding: 48px 20px; background: rgba(15, 23, 42, 0.6); border: 1px dashed rgba(244, 63, 94, 0.3); border-radius: 16px; color: #94a3b8;">
-                <i class="fa-solid fa-lock" style="font-size: 32px; color: #f43f5e; margin-bottom: 12px; display: block;"></i>
-                <h3 style="color: #ffffff; font-size: 16px; margin-bottom: 6px;">Visualização de Telemetria Oculta</h3>
-                <p style="font-size: 13px; max-width: 420px; margin: 0 auto; line-height: 1.5;">O acesso em tempo real aos módulos e canais térmicos está suspenso temporariamente pela administração.</p>
-            </div>
-        `;
+    const abrirApp = async () => {
+        // Verifica SEMPRE o status real no Supabase ANTES de liberar dashboard ou carregar dados!
+        if (user.role !== "admin" && !isModoSuporteAutorizado(user)) {
+            const resSrv = await consultarStatusCeramicaServidor(user);
+            if (resSrv && resSrv.encontrado) {
+                if (resSrv.id) user.ceramicaId = resSrv.id;
+                if (resSrv.nome) user.name = resSrv.nome;
+                user.status = resSrv.status || "Ativo";
+                user.motivoBloqueio = resSrv.motivoBloqueio || null;
+            } else if (resSrv && resSrv.offline) {
+                // Apenas se estiver offline usa fallback local
+                const clientsAdmin = JSON.parse(localStorage.getItem("thermolink_clients_admin") || "[]");
+                const clientRecord = clientsAdmin.find(c =>
+                    (user.ceramicaId && c.id === user.ceramicaId) ||
+                    (c.username && c.username.toLowerCase() === user.username?.toLowerCase())
+                );
+                if (clientRecord && clientRecord.status) {
+                    user.status = clientRecord.status;
+                    if (clientRecord.motivoBloqueio) user.motivoBloqueio = clientRecord.motivoBloqueio;
+                }
+            }
+
+            if (isStatusBloqueado(user.status) && !user.motivoBloqueio) {
+                const motivosMap = JSON.parse(localStorage.getItem("thermolink_motivos_bloqueio") || "{}");
+                if (user.ceramicaId && motivosMap[user.ceramicaId]) {
+                    user.motivoBloqueio = motivosMap[user.ceramicaId];
+                } else if (user.username && motivosMap[user.username.toLowerCase()]) {
+                    user.motivoBloqueio = motivosMap[user.username.toLowerCase()];
+                }
+            }
+        }
+
+        state.isCheckingAccess = false;
+        $("splashScreen").classList.add("hidden");
+        $("mainApp").classList.remove("hidden");
+
+        // Inicia monitoramento contínuo (Realtime + polling + cross-tab) para detectar bloqueios/liberações na hora
+        AccessGuard.iniciarMonitoramento(user);
+
+        if (isUsuarioBloqueado(user)) {
+            ativarBloqueioEfetivo(user.motivoBloqueio, "startup");
+            return;
+        }
+
+        // Acesso ativo: registra telemetria e carrega dashboard normalmente
+        if (sessionStorage.getItem("thermolink_session_recorded") !== user.username) {
+            sessionStorage.setItem("thermolink_session_recorded", user.username);
+            AccessTelemetry.registrarAcesso(user, false);
+        }
+
+        desativarBloqueioEfetivo("startup");
+        voltarListaFornos();
+        carregarFornosELeituras();
+        if (window.ThermoSetpoints) window.ThermoSetpoints.init();
+        if (window.ThermoPush) window.ThermoPush.onAuthChanged();
+    };
+
+    if (usarSplash) {
+        $("splashScreen").classList.remove("hidden");
+        $("splashScreen").classList.remove("splash-out");
+        setTimeout(() => {
+            $("splashScreen").classList.add("splash-out");
+            setTimeout(() => { abrirApp(); }, 500);
+        }, 2500);
+    } else {
+        abrirApp();
     }
 }
 
@@ -570,88 +1167,67 @@ async function verificarDesbloqueio() {
     const btn = $("btnVerificarDesbloqueio");
     if (btn) {
         btn.disabled = true;
-        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Verificando regularização...</span>`;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Verificando liberação...</span>`;
     }
 
     try {
         let isLiberado = false;
-        const cid = state.currentUser?.ceramicaId;
-        const username = state.currentUser?.username;
+        const resSrv = await consultarStatusCeramicaServidor(state.currentUser);
 
-        // 1. Consulta no Supabase
-        if (cid || username) {
-            try {
-                let query = sb.from("ceramicas").select("status, motivo_bloqueio");
-                if (cid && !String(cid).startsWith("cli_")) {
-                    query = query.eq("id", cid);
-                } else if (username) {
-                    query = query.ilike("username", username);
+        if (resSrv && resSrv.encontrado) {
+            if (resSrv.id && state.currentUser) state.currentUser.ceramicaId = resSrv.id;
+            if (!isStatusBloqueado(resSrv.status)) {
+                isLiberado = true;
+            } else if (resSrv.motivoBloqueio && state.currentUser) {
+                state.currentUser.motivoBloqueio = resSrv.motivoBloqueio;
+                if ($("clientBlockedReasonText")) {
+                    $("clientBlockedReasonText").textContent = resSrv.motivoBloqueio;
                 }
-                const { data, error } = await query.maybeSingle();
-                if (!error && data) {
-                    if (data.status === "Ativo") {
-                        isLiberado = true;
-                    } else if (data.motivo_bloqueio) {
-                        state.currentUser.motivoBloqueio = data.motivo_bloqueio;
-                        if ($("clientBlockedReasonText")) {
-                            $("clientBlockedReasonText").textContent = data.motivo_bloqueio;
-                        }
-                    }
-                }
-            } catch (e) {
-                console.warn("[ThermoLink] Erro ao verificar status no Supabase:", e);
             }
-        }
-
-        // 2. Consulta no armazenamento local do Master Admin
-        if (!isLiberado) {
+        } else if (resSrv && resSrv.offline) {
+            // Apenas em modo offline consulta armazenamento local
+            const cid = state.currentUser?.ceramicaId;
+            const username = state.currentUser?.username;
             const localClients = JSON.parse(localStorage.getItem("thermolink_clients_admin") || "[]");
-            const matched = localClients.find(c => 
-                (cid && c.id === cid) || 
+            const matched = localClients.find(c =>
+                (cid && c.id === cid) ||
                 (username && c.username?.toLowerCase() === username?.toLowerCase())
             );
-            if (matched && matched.status === "Ativo") {
+            if (matched && !isStatusBloqueado(matched.status)) {
                 isLiberado = true;
             }
         }
 
         if (isLiberado) {
-            if (state.currentUser) {
-                state.currentUser.status = "Ativo";
-                state.currentUser.motivoBloqueio = null;
-                const saved = localStorage.getItem("thermolink_active_session");
-                if (saved) {
-                    try {
-                        const parsed = JSON.parse(saved);
-                        parsed.status = "Ativo";
-                        parsed.motivoBloqueio = null;
-                        localStorage.setItem("thermolink_active_session", JSON.stringify(parsed));
-                    } catch (e) {}
-                }
-            }
-            $("clientBlockedOverlay")?.classList.add("hidden");
+            desativarBloqueioEfetivo("manual");
             alert("Acesso liberado! Seus fornos e telemetria estão sendo carregados.");
-            await carregarFornosELeituras();
         } else {
-            alert("Seu acesso ainda consta como suspenso pela administração.\nCaso já tenha efetuado a regularização, aguarde a liberação pelo administrador.");
+            alert("Seu acesso ainda consta como bloqueado pela administração.\nVocê permanece logado — assim que o administrador liberar, o acesso será restaurado.");
         }
     } finally {
         if (btn) {
             btn.disabled = false;
-            btn.innerHTML = `<i class="fa-solid fa-rotate"></i> <span>Verificar Regularização</span>`;
+            btn.innerHTML = `<i class="fa-solid fa-rotate"></i> <span>Verificar Liberação</span>`;
         }
     }
 }
 
 function sairModoSuporte() {
+    AccessGuard.pararMonitoramento();
+    sessionStorage.removeItem("thermolink_support_admin_token");
     localStorage.removeItem("thermolink_active_session");
     window.location.href = "admin.html";
 }
 
 function realizarLogout() {
+    AccessGuard.pararMonitoramento();
     AccessTelemetry.encerrarSessao();
+    limparPainelBloqueado();
+    sessionStorage.removeItem("thermolink_support_admin_token");
     localStorage.removeItem("thermolink_active_session");
     state.currentUser = null;
+    state.isAccessBlocked = false;
+    state.isCheckingAccess = false;
     $("mainApp").classList.add("hidden");
     $("splashScreen").classList.add("hidden");
     $("clientBlockedOverlay").classList.add("hidden");
@@ -668,7 +1244,7 @@ function realizarLogout() {
 // ==========================================================================
 
 async function carregarFornosELeituras() {
-    if (state.currentUser && state.currentUser.status === "Bloqueado") {
+    if (bloquearSeSuspenso()) {
         return;
     }
     if (state.isPolling) return;
@@ -766,6 +1342,12 @@ async function carregarFornosELeituras() {
             return;
         }
 
+        // Aborta imediatamente caso a cerâmica tenha sido bloqueada durante a requisição
+        if (isUsuarioBloqueado()) {
+            limparPainelBloqueado();
+            return;
+        }
+
         // Filtro estrito em memória: garante que apenas leituras do hardware vinculado entrem
         const leiturasData = (rawLeiturasData || []).filter(r => {
             if (state.currentUser && state.currentUser.role !== "admin") {
@@ -855,6 +1437,7 @@ async function carregarFornosELeituras() {
 }
 
 async function getHistoricoModulo(modulo, limit = 1000) {
+    if (isUsuarioBloqueado()) return [];
     try {
         let q = sb
             .from("leituras")
@@ -882,6 +1465,7 @@ async function getHistoricoModulo(modulo, limit = 1000) {
             .limit(limit);
 
         if (error) return [];
+        if (isUsuarioBloqueado()) return [];
 
         const filtered = (data || []).filter(r => {
             if (state.currentUser && state.currentUser.role !== "admin") {
@@ -918,6 +1502,7 @@ function getNomeForno(modulo) {
 }
 
 function renderListaFornos() {
+    if (bloquearSeSuspenso()) return;
     if (state.selectedModule !== null) return;
 
     state.miniCharts.forEach(c => c.destroy());
@@ -1026,6 +1611,7 @@ function renderListaFornos() {
 // ==========================================================================
 
 async function abrirDetalheForno(modulo) {
+    if (bloquearSeSuspenso()) return;
     const mod = Number(modulo);
     state.selectedModule = mod;
     state.analysisModule = mod;
@@ -1051,6 +1637,7 @@ async function abrirDetalheForno(modulo) {
 }
 
 function voltarListaFornos() {
+    if (bloquearSeSuspenso()) return;
     state.selectedModule = null;
 
     $("headerTitle").textContent = "ThermoLink";
@@ -1069,6 +1656,7 @@ function voltarListaFornos() {
 }
 
 function atualizarFaixaResumoAnalise(modulo) {
+    if (isUsuarioBloqueado()) return;
     const mod = Number(modulo);
     const reading = state.readings.get(mod);
     const online = isFornoOnline(reading);
@@ -1093,6 +1681,7 @@ function atualizarFaixaResumoAnalise(modulo) {
 // ==========================================================================
 
 async function carregarDadosAnalise() {
+    if (bloquearSeSuspenso()) return;
     const mod = state.analysisModule || state.selectedModule;
     if (!mod) return;
 
@@ -1100,6 +1689,7 @@ async function carregarDadosAnalise() {
 
     // Carrega leituras históricas do forno selecionado (amostragem máxima de até 1000 leituras)
     const rows = await getHistoricoModulo(mod, 1000);
+    if (isUsuarioBloqueado()) return;
     state.currentAnalysisRawHistory = rows;
 
     aplicarFiltrosEAtualizarAnalise();
@@ -1107,6 +1697,7 @@ async function carregarDadosAnalise() {
 
 // FILTRO DE PERÍODO / TEMPO (HORAS)
 function filtrarTempoAnalise(horas, btn) {
+    if (bloquearSeSuspenso()) return;
     state.analysisTimeRange = horas;
     document.querySelectorAll("#anTimeFilter .pill-btn").forEach(b => b.classList.remove("active"));
     if (btn) btn.classList.add("active");
@@ -1115,6 +1706,7 @@ function filtrarTempoAnalise(horas, btn) {
 
 // FILTRO DE CANAIS (AMBOS, C1, C2)
 function filtrarCanaisAnalise(canal, btn) {
+    if (bloquearSeSuspenso()) return;
     state.analysisChannelFilter = canal;
     document.querySelectorAll("#anChannelFilter .pill-btn").forEach(b => b.classList.remove("active"));
     if (btn) btn.classList.add("active");
@@ -1169,6 +1761,7 @@ function limparEstatisticasAnalise() {
 }
 
 function atualizarPainelAnalise(rows) {
+    if (bloquearSeSuspenso()) return;
     if (!rows.length) {
         limparEstatisticasAnalise();
         if ($("userCaldasTableBody")) {
@@ -1274,6 +1867,7 @@ function renderTabelaAnalise(rows) {
 }
 
 function renderGraficoAnalise(rows) {
+    if (bloquearSeSuspenso()) return;
     const canvas = $("analysisChartCanvas");
     if (!canvas || !rows.length) return;
 
@@ -1516,6 +2110,7 @@ function renderGraficoAnalise(rows) {
 // ==============================================================================
 
 function renderTabelaCaldasUsuario(analise) {
+    if (isUsuarioBloqueado()) return;
     const tbody = $("userCaldasTableBody");
     if (!tbody) return;
 
@@ -1613,6 +2208,7 @@ function recalcularCaldasUsuario(analise) {
 }
 
 function confirmarCaldaUsuario(idx) {
+    if (bloquearSeSuspenso()) return;
     if (!state.currentCaldasAnalise || !state.currentCaldasAnalise.caldas || !state.currentCaldasAnalise.caldas[idx]) return;
     const c = state.currentCaldasAnalise.caldas[idx];
     c.revisado = true;
@@ -1622,6 +2218,7 @@ function confirmarCaldaUsuario(idx) {
 }
 
 function descartarCaldaUsuario(idx) {
+    if (bloquearSeSuspenso()) return;
     if (!state.currentCaldasAnalise || !state.currentCaldasAnalise.caldas || !state.currentCaldasAnalise.caldas[idx]) return;
     const c = state.currentCaldasAnalise.caldas[idx];
     if (!confirm(`Deseja remover a calda ${c.numeroTexto} (${c.horarioCalda} - ${c.tempMinimo}°C)?`)) return;
@@ -1633,6 +2230,7 @@ function descartarCaldaUsuario(idx) {
 }
 
 function abrirModalAjustarCaldaUsuario(idx) {
+    if (bloquearSeSuspenso()) return;
     if (!state.currentCaldasAnalise || !state.currentCaldasAnalise.caldas || !state.currentCaldasAnalise.caldas[idx]) return;
     const c = state.currentCaldasAnalise.caldas[idx];
 
@@ -1659,6 +2257,7 @@ function abrirModalAjustarCaldaUsuario(idx) {
 }
 
 function abrirModalAdicionarCaldaUsuario() {
+    if (bloquearSeSuspenso()) return;
     const modal = $("modalEditarCaldaUsuario");
     if (!modal) return;
 
@@ -1686,6 +2285,7 @@ function fecharModalCaldaUsuario() {
 }
 
 function salvarAjusteCaldaUsuario() {
+    if (bloquearSeSuspenso()) return;
     const idxStr = $("modalCaldaUserIndex") ? $("modalCaldaUserIndex").value : "-1";
     const idx = parseInt(idxStr, 10);
     const dataVal = $("modalCaldaUserData")?.value;
@@ -1745,6 +2345,7 @@ function salvarAjusteCaldaUsuario() {
 }
 
 function restaurarDeteccaoCaldasUsuario() {
+    if (bloquearSeSuspenso()) return;
     const rows = state.currentAnalysisFilteredHistory || state.currentAnalysisRawHistory || [];
     if (!rows.length) {
         alert("Nenhuma leitura disponível para análise.");
@@ -1772,6 +2373,7 @@ function aoClicarCanvasAnalise(event) {
 }
 
 async function abrirGraficoLandscape() {
+    if (bloquearSeSuspenso()) return;
     const modal = $("modalGraficoLandscape");
     if (!modal) return;
 
@@ -1840,6 +2442,7 @@ function fecharGraficoLandscape() {
 }
 
 function renderGraficoLandscape(rows) {
+    if (bloquearSeSuspenso()) return;
     const canvas = $("landscapeChartCanvas");
     if (!canvas || !rows.length) return;
 
@@ -2519,6 +3122,7 @@ function configurarBotoesNavegacaoContinuo() {
 // ==========================================================================
 
 function navegarAba(aba) {
+    if (bloquearSeSuspenso()) return;
     state.activeTab = aba;
 
     if (aba === "fornos") {
@@ -2579,6 +3183,7 @@ const historicoCachePorModulo = new Map(); // mod -> { minStartMs, rows: [] }
  * e renderiza os cards de seleção de forno.
  */
 async function carregarHistoricoQueimas(forcarRecarga = false) {
+    if (bloquearSeSuspenso()) return;
     const ovensGrid = $("histOvensSelectorGrid");
     const refreshIcon = $("iconRefreshHistorico");
     if (forcarRecarga) {
@@ -2589,8 +3194,9 @@ async function carregarHistoricoQueimas(forcarRecarga = false) {
     try {
         // Se state.ovens ainda não foi populado, garante o carregamento inicial
         if (!state.ovens || state.ovens.length === 0 || forcarRecarga) {
-            await loadData();
+            await carregarFornosELeituras();
         }
+        if (isUsuarioBloqueado()) return;
 
         // Consulta complementar à tabela 'fornos' do Supabase para a cerâmica logada
         let dbFornos = [];
@@ -2605,6 +3211,7 @@ async function carregarHistoricoQueimas(forcarRecarga = false) {
                 dbFornos = fData;
             }
         }
+        if (isUsuarioBloqueado()) return;
 
         // Exibe ESTRITAMENTE os fornos que possuem alguma leitura registrada no banco de dados (state.readings)
         const ovensMap = new Map();
@@ -2727,6 +3334,7 @@ async function carregarHistoricoQueimas(forcarRecarga = false) {
  * PASSO 2: Ação ao clicar no Card de um Forno específico -> abre a aba de histórico daquele forno
  */
 async function selecionarFornoHistorico(modulo) {
+    if (bloquearSeSuspenso()) return;
     state.historicoFornoSelecionado = Number(modulo);
     state.historicoPaginaTabela = 1;
 
@@ -2751,6 +3359,7 @@ function voltarListaFornosHistorico() {
  * PASSO 3: Ação ao trocar o Filtro Temporal (7d, 15d, 30d, 60d, 90d ou Personalizado)
  */
 async function selecionarPeriodoHistorico(diasOuCustom, btn) {
+    if (bloquearSeSuspenso()) return;
     state.historicoPeriodoDias = String(diasOuCustom);
     state.historicoPaginaTabela = 1;
 
@@ -2779,6 +3388,7 @@ async function selecionarPeriodoHistorico(diasOuCustom, btn) {
 }
 
 async function aplicarFiltroDataCustomHistorico() {
+    if (bloquearSeSuspenso()) return;
     const startVal = $("histDateStart")?.value;
     const endVal = $("histDateEnd")?.value;
     if (!startVal || !endVal) {
@@ -2833,6 +3443,7 @@ function alternarEscalaTempoGraficoHistorico(modoEscala) {
  * para o Forno selecionado e intervalo de datas ativo
  */
 async function carregarDadosHistoricoFornoSelecionado() {
+    if (bloquearSeSuspenso()) return;
     const reqId = ++historicoActiveRequestId;
     const mod = Number(state.historicoFornoSelecionado || 1);
     const ovenObj = (state.ovens || []).find(o => Number(o.numero) === mod);
@@ -3530,6 +4141,7 @@ function renderizarCiclosDiariosHistorico(leituras, mod, ovenName) {
  * Exibe o Gráfico exclusivo do dia + Cards de Pico Máximo, Média e Pico Mínimo com horários + Lista Resumida do Dia
  */
 function inspecionarDiaHistorico(dataStr, indiceCiclo) {
+    if (bloquearSeSuspenso()) return;
     const grupos = state.historicoGruposPorDia;
     if (!grupos || !grupos.has(dataStr)) return;
 
@@ -3903,6 +4515,7 @@ function mudarPaginaTabelaHistorico(delta) {
 }
 
 function exportarCSVHistoricoForno() {
+    if (bloquearSeSuspenso()) return;
     const leituras = state.historicoLeiturasAtuais || [];
     if (!leituras.length) {
         alert("Não há leituras carregadas neste período para exportar.");
@@ -3974,6 +4587,10 @@ function updateLivePill(online) {
 }
 
 async function atualizarManual() {
+    if (isUsuarioBloqueado()) {
+        await AccessGuard.verificarAgora("manual");
+        return;
+    }
     const icon = $("refreshIcon");
     if (icon) icon.style.transform = "rotate(360deg)";
     await carregarFornosELeituras();
@@ -3997,15 +4614,20 @@ document.addEventListener("DOMContentLoaded", () => {
     // Sem sessão / sessão inválida → tela de login direto
     const sessao = verificarSessaoSalva();
     if (sessao) {
-        iniciarPainelUsuario(sessao, true);
+        const jaBloqueado = sessao.role !== "admin" && !isModoSuporteAutorizado(sessao) && isStatusBloqueado(sessao.status);
+        if (jaBloqueado) {
+            neutralizarUrlProtegida();
+        }
+        iniciarPainelUsuario(sessao, !jaBloqueado);
     } else {
+        neutralizarUrlProtegida();
         $("splashScreen").classList.add("hidden");
         $("loginScreen").classList.remove("hidden");
     }
 
     // Sincronização automática a cada 8 segundos (apenas para clientes ativos)
     setInterval(() => {
-        if (state.currentUser && state.currentUser.status !== "Bloqueado") {
+        if (state.currentUser && !isUsuarioBloqueado() && !state.isCheckingAccess) {
             carregarFornosELeituras();
         }
     }, 8000);
@@ -4103,6 +4725,7 @@ function atualizarBotaoAlarme() {
 }
 
 function checarAlarmesSonoros() {
+    if (isUsuarioBloqueado()) return;
     if (alarmMuted || !state.readings) return;
     for (const [mod, r] of state.readings.entries()) {
         const c1 = numVal(r?.canal_1);
@@ -4137,6 +4760,7 @@ document.addEventListener("fullscreenchange", () => {
 });
 
 function imprimirRelatorioQueima() {
+    if (bloquearSeSuspenso()) return;
     window.print();
 }
 
@@ -4167,6 +4791,7 @@ window.ThermoSetpoints = {
     },
 
     init() {
+        if (isUsuarioBloqueado()) return;
         if (this.isInitialized) return;
         this.isInitialized = true;
 
@@ -4204,6 +4829,7 @@ window.ThermoSetpoints = {
     },
 
     async carregarDoSupabase() {
+        if (isUsuarioBloqueado()) return;
         try {
             let query = sb
                 .from("fornos")
@@ -4217,6 +4843,7 @@ window.ThermoSetpoints = {
             }
 
             const { data, error } = await query;
+            if (isUsuarioBloqueado()) return;
 
             if (!error && Array.isArray(data) && data.length > 0) {
                 data.forEach(item => {
@@ -4246,10 +4873,12 @@ window.ThermoSetpoints = {
     },
 
     iniciarRealtime() {
+        if (isUsuarioBloqueado()) return;
         if (this.realtimeChannel) return;
         try {
             this.realtimeChannel = sb.channel("thermolink_setpoints_sync")
                 .on("postgres_changes", { event: "*", schema: "public", table: "fornos" }, payload => {
+                    if (isUsuarioBloqueado()) return;
                     const rec = payload.new || payload.record;
                     if (rec && rec.modulo_alutal) {
                         const mod = Number(rec.modulo_alutal);
@@ -4289,11 +4918,23 @@ window.ThermoSetpoints = {
     },
 
     salvarCacheLocal() {
+        if (isUsuarioBloqueado()) return;
         try {
             const obj = {};
             this.cache.forEach((v, k) => { obj[k] = v; });
             localStorage.setItem("thermolink_setpoints_cache", JSON.stringify(obj));
         } catch (e) {}
+    },
+
+    encerrar() {
+        if (this.realtimeChannel) {
+            try { sb.removeChannel(this.realtimeChannel); } catch (e) {}
+            this.realtimeChannel = null;
+        }
+        this.cache.clear();
+        this.isInitialized = false;
+        const modal = $("modalSetpoints");
+        if (modal) modal.classList.add("hidden");
     },
 
     sincronizarComFornos() {
@@ -4493,6 +5134,7 @@ window.ThermoSetpoints = {
     },
 
     abrirModalParaFornoAtual() {
+        if (bloquearSeSuspenso()) return;
         const mod = state.analysisModule || state.selectedModule || 1;
         this.currentModule = mod;
 
@@ -4639,6 +5281,7 @@ window.ThermoSetpoints = {
 // Garante que o registro do forno/módulo exista no Supabase com upsert automático
 // Garante que o registro do forno/módulo exista no Supabase com upsert automático
 async function garantirFornoExiste(modulo, novoSp1 = 650, novoSp2 = 900, comando = 'IDLE', pendente = false) {
+    if (bloquearSeSuspenso()) return null;
     const mod = Number(modulo) || 1;
     const cid = state.currentUser?.ceramicaId || null;
 
@@ -4731,6 +5374,7 @@ async function garantirFornoExiste(modulo, novoSp1 = 650, novoSp2 = 900, comando
 
 // 1. SOLICITAR LEITURA DE SETPOINT DO APARELHO (GETSP)
 async function solicitarLeituraSetpoint(moduloExplicito) {
+    if (bloquearSeSuspenso()) return;
     const sel = $("selModuloSetpoint") || $("selModuloSetpoints");
     const mod = Number(moduloExplicito) || Number(sel?.value) || window.ThermoSetpoints?.currentModule || state.analysisModule || state.selectedModule || 1;
 
@@ -4933,6 +5577,7 @@ async function solicitarLeituraSetpoint(moduloExplicito) {
 
 // 2. ENVIAR E GRAVAR NOVO SETPOINT NO APARELHO (SETSP)
 async function enviarNovoSetpoint() {
+    if (bloquearSeSuspenso()) return;
     const sel = $("selModuloSetpoint") || $("selModuloSetpoints");
     const mod = Number(sel?.value) || window.ThermoSetpoints?.currentModule || state.selectedModule || 1;
 
@@ -5159,6 +5804,7 @@ async function enviarNovoSetpoint() {
 
 // 3. AJUSTE DE PASSO (-10°C / +10°C)
 function ajustarSetpointPasso(canal, delta) {
+    if (bloquearSeSuspenso()) return;
     const inpId = canal === 1 ? "inpNovoSetpoint1" : "inpNovoSetpoint2";
     const inp = $(inpId) || (canal === 1 ? $("inpSetSp1") : $("inpSetSp2"));
     if (!inp) return;
@@ -5211,6 +5857,7 @@ function atualizarLabelBotaoGravar() {
 
 // 6. APLICA PRESET RÁPIDO
 function aplicarPresetRapido(sp1, sp2, btnEl) {
+    if (bloquearSeSuspenso()) return;
     const inp1 = $("inpNovoSetpoint1");
     const inp2 = $("inpNovoSetpoint2");
     if (inp1) inp1.value = sp1;

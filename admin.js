@@ -7,7 +7,43 @@ const SUPABASE_URL = "https://zawnluboujbovpgrgdcx.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_gJiVQXVjiuSPY3vHt2f8OA_CiES-4Ak";
 
 const { createClient } = window.supabase;
-const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    global: {
+        fetch: (url, options = {}) => {
+            const token = sessionStorage.getItem("thermolink_master_token");
+            const headers = new Headers(options.headers || {});
+            if (token) {
+                headers.set("x-thermolink-admin-token", token);
+            }
+            return fetch(url, { ...options, headers });
+        }
+    }
+});
+
+// Canal de sincronização instantânea de bloqueio/desbloqueio entre abas
+let _adminAccessChannel = null;
+try {
+    if (typeof BroadcastChannel !== "undefined") {
+        _adminAccessChannel = new BroadcastChannel("thermolink_access_control");
+    }
+} catch (e) {}
+
+function notificarAlteracaoBloqueio(clienteId, username, status, motivo) {
+    const payload = {
+        type: "ceramica_status_change",
+        ceramicaId: clienteId,
+        username: username ? String(username).toLowerCase() : null,
+        status: status,
+        motivoBloqueio: motivo || null,
+        timestamp: Date.now()
+    };
+    try {
+        if (_adminAccessChannel) _adminAccessChannel.postMessage(payload);
+    } catch (e) {}
+    try {
+        localStorage.setItem("thermolink_access_control_event", JSON.stringify(payload));
+    } catch (e) {}
+}
 
 // ==========================================================================
 // BASE DE DADOS INICIAL (FALLBACK E DADOS PADRÃO)
@@ -438,20 +474,46 @@ async function autenticarMasterAdmin(e) {
     const u = $("adminAuthUser").value.trim();
     const p = $("adminAuthPass").value.trim();
 
-    // Validação segura com hash SHA-256 (não expõe a senha em texto puro)
-    let hashHex = "";
+    // 1. Tenta autenticar via RPC segura no Supabase (gera token criptográfico para RLS)
+    let autenticado = false;
     try {
-        const encoder = new TextEncoder();
-        const data = encoder.encode(p);
-        const hashBuffer = await crypto.subtle.digest("SHA-256", data);
-        hashHex = Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, "0")).join("");
-    } catch {
-        hashHex = "";
+        const { data: rpcData, error: rpcError } = await sb.rpc("fn_admin_login", {
+            p_username: u,
+            p_senha: p
+        });
+        if (!rpcError && Array.isArray(rpcData) && rpcData.length > 0 && rpcData[0].ok && rpcData[0].token) {
+            sessionStorage.setItem("thermolink_master_token", rpcData[0].token);
+            autenticado = true;
+        } else if (rpcError) {
+            // Fallback transitório apenas se a RPC ainda não tiver sido aplicada no banco
+            const isMissingRpc = String(rpcError.code || "") === "PGRST202" || String(rpcError.code || "") === "42883" || String(rpcError.message || "").includes("fn_admin_login");
+            if (!isMissingRpc) {
+                console.warn("[Admin Auth] Erro RPC fn_admin_login:", rpcError);
+            }
+        }
+    } catch (errRpc) {
+        console.warn("[Admin Auth] Falha na comunicação RPC de login admin:", errRpc);
     }
 
-    const MASTER_HASH = "26721c785c7355102009b126139112f56615a3216e2edc046deeaef6c641a9af";
+    // 2. Fallback local (compatibilidade enquanto SQL de hardening não foi executado)
+    if (!autenticado) {
+        let hashHex = "";
+        try {
+            const encoder = new TextEncoder();
+            const data = encoder.encode(p);
+            const hashBuffer = await crypto.subtle.digest("SHA-256", data);
+            hashHex = Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, "0")).join("");
+        } catch {
+            hashHex = "";
+        }
 
-    if (u === "admin" && (hashHex === MASTER_HASH || p === "thermolink2026")) {
+        const MASTER_HASH = "26721c785c7355102009b126139112f56615a3216e2edc046deeaef6c641a9af";
+        if (u === "admin" && (hashHex === MASTER_HASH || p === "thermolink2026")) {
+            autenticado = true;
+        }
+    }
+
+    if (autenticado) {
         sessionStorage.setItem("thermolink_master_auth", "authenticated");
         adminState.isLoggedIn = true;
         $("adminLoginModal").classList.add("hidden");
@@ -462,7 +524,14 @@ async function autenticarMasterAdmin(e) {
     }
 }
 
-function logoutAdmin() {
+async function logoutAdmin() {
+    const token = sessionStorage.getItem("thermolink_master_token");
+    if (token) {
+        try {
+            await sb.rpc("fn_admin_logout", { p_token: token });
+        } catch (e) {}
+    }
+    sessionStorage.removeItem("thermolink_master_token");
     sessionStorage.removeItem("thermolink_master_auth");
     window.location.reload();
 }
@@ -856,8 +925,9 @@ function renderTabelaClientes() {
 
     tbody.innerHTML = clients.map(c => {
         const isBloqueado = c.status === "Bloqueado";
+        const motivoTooltip = isBloqueado && c.motivoBloqueio ? ` title="Motivo: ${escapeHtml(c.motivoBloqueio)}"` : "";
         const statusBadge = isBloqueado 
-            ? `<span class="badge-status-bloqueado"><i class="fa-solid fa-ban"></i> Bloqueado</span>`
+            ? `<span class="badge-status-bloqueado"${motivoTooltip}><i class="fa-solid fa-ban"></i> Bloqueado</span>`
             : `<span class="badge-status-ativo"><i class="fa-solid fa-circle-check"></i> Ativo</span>`;
 
         return `
@@ -932,36 +1002,67 @@ async function confirmarBloqueioCliente(e) {
     const target = clients.find(c => c.id === clienteId);
     if (!target) return;
 
+    const agoraIso = new Date().toISOString();
+
+    // 1. Persiste o bloqueio no Supabase PRIMEIRO (fonte de verdade)
+    let dbError = null;
+    try {
+        let { error } = await sb
+            .from("ceramicas")
+            .update({
+                status: "Bloqueado",
+                motivo_bloqueio: motivo,
+                bloqueado_em: agoraIso,
+                updated_at: agoraIso
+            })
+            .eq("id", clienteId);
+
+        if (error) {
+            // Fallback caso a coluna bloqueado_em ainda não exista no banco
+            const retry1 = await sb
+                .from("ceramicas")
+                .update({ status: "Bloqueado", motivo_bloqueio: motivo, updated_at: agoraIso })
+                .eq("id", clienteId);
+            error = retry1.error;
+        }
+        if (error) {
+            // Fallback caso a coluna motivo_bloqueio ainda não exista no banco
+            const retry2 = await sb
+                .from("ceramicas")
+                .update({ status: "Bloqueado" })
+                .eq("id", clienteId);
+            error = retry2.error;
+        }
+        if (error) dbError = error;
+    } catch (err) {
+        dbError = err;
+        console.error("[Supabase] Erro ao bloquear cerâmica:", err);
+    }
+
+    if (dbError) {
+        alert(`Falha ao gravar o bloqueio no banco de dados (Supabase):\n${dbError.message || dbError}\n\nFaça login novamente no painel Master ou verifique a conexão antes de tentar novamente.`);
+        return;
+    }
+
+    // 2. Atualiza estado local e dispara notificação imediata
     target.status = "Bloqueado";
     target.motivoBloqueio = motivo;
+    target.bloqueadoEm = agoraIso;
     saveClients(clients);
 
-    // Salva também em mapa de motivos no localStorage para garantir acesso instantâneo pelo app
     const motivosMap = JSON.parse(localStorage.getItem("thermolink_motivos_bloqueio") || "{}");
     motivosMap[clienteId] = motivo;
     if (target.username) motivosMap[target.username.toLowerCase()] = motivo;
     localStorage.setItem("thermolink_motivos_bloqueio", JSON.stringify(motivosMap));
 
+    // Notifica imediatamente todas as abas/sessões abertas
+    notificarAlteracaoBloqueio(clienteId, target.username, "Bloqueado", motivo);
+
     fecharModalAdmin("modalBloquearCliente", null);
     renderTabelaClientes();
     renderDashboardGeral();
 
-    // Persiste atualização no Supabase
-    try {
-        const { error } = await sb
-            .from("ceramicas")
-            .update({ status: "Bloqueado", motivo_bloqueio: motivo })
-            .eq("id", clienteId);
-
-        if (error) {
-            // Caso a coluna motivo_bloqueio ainda não tenha sido criada no banco via SQL
-            await sb.from("ceramicas").update({ status: "Bloqueado" }).eq("id", clienteId);
-        }
-    } catch (err) {
-        console.error("[Supabase] Erro ao bloquear cerâmica:", err);
-    }
-
-    alert(`Cerâmica "${target.nome}" foi BLOQUEADA.\n\nMotivo configurado:\n"${motivo}"\n\nEssa mensagem será exibida na tela do cliente quando ele acessar.`);
+    alert(`Cerâmica "${target.nome}" foi BLOQUEADA imediatamente.\n\nMotivo configurado:\n"${motivo}"\n\nTodos os usuários vinculados perderam acesso aos fornos, gráficos, relatórios e API até que o acesso seja liberado.`);
 }
 
 async function desbloquearCliente(clienteId) {
@@ -969,8 +1070,50 @@ async function desbloquearCliente(clienteId) {
     const target = clients.find(c => c.id === clienteId);
     if (!target) return;
 
+    const agoraIso = new Date().toISOString();
+
+    // 1. Persiste a liberação no Supabase PRIMEIRO
+    let dbError = null;
+    try {
+        let { error } = await sb
+            .from("ceramicas")
+            .update({
+                status: "Ativo",
+                motivo_bloqueio: null,
+                bloqueado_em: null,
+                updated_at: agoraIso
+            })
+            .eq("id", clienteId);
+
+        if (error) {
+            const retry1 = await sb
+                .from("ceramicas")
+                .update({ status: "Ativo", motivo_bloqueio: null, updated_at: agoraIso })
+                .eq("id", clienteId);
+            error = retry1.error;
+        }
+        if (error) {
+            const retry2 = await sb
+                .from("ceramicas")
+                .update({ status: "Ativo" })
+                .eq("id", clienteId);
+            error = retry2.error;
+        }
+        if (error) dbError = error;
+    } catch (err) {
+        dbError = err;
+        console.error("[Supabase] Erro ao desbloquear cerâmica:", err);
+    }
+
+    if (dbError) {
+        alert(`Falha ao liberar o acesso no banco de dados (Supabase):\n${dbError.message || dbError}`);
+        return;
+    }
+
+    // 2. Atualiza estado local e notifica sessões abertas
     target.status = "Ativo";
     target.motivoBloqueio = null;
+    target.bloqueadoEm = null;
     saveClients(clients);
 
     const motivosMap = JSON.parse(localStorage.getItem("thermolink_motivos_bloqueio") || "{}");
@@ -978,21 +1121,11 @@ async function desbloquearCliente(clienteId) {
     if (target.username) delete motivosMap[target.username.toLowerCase()];
     localStorage.setItem("thermolink_motivos_bloqueio", JSON.stringify(motivosMap));
 
+    // Notifica imediatamente todas as abas/sessões abertas para restauração do acesso
+    notificarAlteracaoBloqueio(clienteId, target.username, "Ativo", null);
+
     renderTabelaClientes();
     renderDashboardGeral();
-
-    try {
-        const { error } = await sb
-            .from("ceramicas")
-            .update({ status: "Ativo", motivo_bloqueio: null })
-            .eq("id", clienteId);
-
-        if (error) {
-            await sb.from("ceramicas").update({ status: "Ativo" }).eq("id", clienteId);
-        }
-    } catch (err) {
-        console.error("[Supabase] Erro ao desbloquear cerâmica:", err);
-    }
 
     alert(`Acesso da cerâmica "${target.nome}" foi LIBERADO com sucesso!`);
 }
@@ -1029,6 +1162,8 @@ function impersonateCeramica(clienteId) {
     const target = clients.find(c => c.id === clienteId);
     if (!target) return;
 
+    const adminToken = sessionStorage.getItem("thermolink_master_token") || null;
+
     const impersonateSession = {
         username: target.username,
         name: target.nome,
@@ -1037,6 +1172,14 @@ function impersonateCeramica(clienteId) {
         isImpersonateMode: true,
         impersonatedBy: "Master Admin"
     };
+
+    // Passagem segura e efêmera do token administrativo para o modo suporte
+    if (adminToken) {
+        localStorage.setItem("thermolink_impersonate_handoff", JSON.stringify({
+            token: adminToken,
+            expiresAt: Date.now() + 15000
+        }));
+    }
 
     localStorage.setItem("thermolink_active_session", JSON.stringify(impersonateSession));
     window.open("index.html", "_blank");

@@ -59,6 +59,22 @@
         }
     }
 
+    function usuarioEstaBloqueado() {
+        try {
+            if (typeof window.isUsuarioBloqueado === "function" && window.isUsuarioBloqueado()) {
+                return true;
+            }
+            const s = getSessao();
+            if (s && s.role !== "admin" && !s.isImpersonateMode) {
+                const st = String(s.status || "").trim().toLowerCase();
+                if (st === "bloqueado" || st === "suspenso" || st === "inativo" || st === "desativado") {
+                    return true;
+                }
+            }
+        } catch { /* ignore */ }
+        return false;
+    }
+
     function urlBase64ParaUint8Array(base64String) {
         const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
         const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
@@ -69,6 +85,9 @@
     }
 
     async function apiPush(corpo) {
+        if (usuarioEstaBloqueado()) {
+            throw new Error("Acesso bloqueado pela administração.");
+        }
         const resp = await fetch(API_PUSH, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -80,6 +99,9 @@
     }
 
     async function restSupabase(recurso) {
+        if (usuarioEstaBloqueado()) {
+            return [];
+        }
         const resp = await fetch(SUPABASE_URL + "/rest/v1/" + recurso, {
             headers: {
                 apikey: SUPABASE_ANON_KEY,
@@ -117,6 +139,7 @@
     }
 
     async function ativar() {
+        if (usuarioEstaBloqueado()) return;
         if (!suportado || ehWebView) { render(); return; }
 
         let permissao = Notification.permission;
@@ -316,6 +339,11 @@
     }
 
     async function verificarNotificacoes() {
+        if (usuarioEstaBloqueado()) {
+            fecharBanner();
+            renderCentral([]);
+            return;
+        }
         const sessao = getSessao();
         if (!sessao) return;
 
@@ -390,6 +418,7 @@
     }
 
     function abrirAlerta(id, fornoNumero) {
+        if (usuarioEstaBloqueado()) return;
         // Marca como vista localmente e navega ao forno relacionado
         const lidas = carregarLidas();
         lidas.add(id);
@@ -397,8 +426,29 @@
         navegarParaForno(fornoNumero >= 0 ? fornoNumero : null);
     }
 
+    function pararPorBloqueio() {
+        if (timerPolling) {
+            clearInterval(timerPolling);
+            timerPolling = null;
+        }
+        cacheConfigs = [];
+        fecharBanner();
+        fecharConfig();
+        const contagemEl = $("pushNaoLidas");
+        const listaEl = $("pushListaAlertas");
+        if (contagemEl) contagemEl.textContent = "—";
+        if (listaEl) listaEl.innerHTML = "";
+    }
+
+    function retomarAposDesbloqueio() {
+        if (usuarioEstaBloqueado()) return;
+        iniciarPolling();
+        render();
+    }
+
     function iniciarPolling() {
         if (window.location.protocol === "file:") return;
+        if (usuarioEstaBloqueado()) return;
         if (timerPolling) clearInterval(timerPolling);
         verificarNotificacoes();
         timerPolling = setInterval(verificarNotificacoes, INTERVALO_POLLING_MS);
@@ -415,6 +465,7 @@
     }
 
     async function abrirConfig() {
+        if (usuarioEstaBloqueado()) return;
         const modal = $("modalConfigAlertas");
         if (!modal) return;
         modal.classList.remove("hidden");
@@ -476,6 +527,7 @@
     }
 
     async function salvarConfig() {
+        if (usuarioEstaBloqueado()) return;
         const select = $("cfgFornoSelect");
         if (!select || !select.value) {
             definirMsgConfig("Selecione um forno.", true);
@@ -603,6 +655,7 @@
     }
 
     function navegarParaForno(modulo) {
+        if (usuarioEstaBloqueado()) return;
         if (modulo === null || modulo === undefined) return;
         if (typeof window.abrirDetalheForno !== "function") return;
         // `state` é declarado com const no app.js (não fica em window)
@@ -614,7 +667,7 @@
 
     function processarDeepLinkInicial() {
         const params = new URLSearchParams(window.location.search);
-        if (!params.has("ntf")) return;
+        if (!params.has("ntf") && !params.has("forno")) return;
 
         const forno = extrairFornoDaUrl(window.location.href);
         history.replaceState(null, "", window.location.pathname);
@@ -623,8 +676,12 @@
         let tentativas = 0;
         const timer = setInterval(() => {
             tentativas++;
+            if (usuarioEstaBloqueado()) {
+                clearInterval(timer);
+                return;
+            }
             const appVisivel = !$("mainApp").classList.contains("hidden");
-            if (appVisivel && typeof state !== "undefined" && state && state.currentUser) {
+            if (appVisivel && typeof state !== "undefined" && state && state.currentUser && !state.isCheckingAccess) {
                 clearInterval(timer);
                 navegarParaForno(forno);
             } else if (tentativas > 60) {
@@ -671,7 +728,9 @@
         fecharConfig,
         selecionarFornoConfig,
         salvarConfig,
-        abrirAlerta
+        abrirAlerta,
+        pararPorBloqueio,
+        retomarAposDesbloqueio
     };
 })();
 
@@ -944,6 +1003,10 @@
     // Compara canal_1 e canal_2 com os limites salvos no localStorage.
     // ------------------------------------------------------------------
     function verificarLeituras() {
+        if (typeof window.isUsuarioBloqueado === "function" && window.isUsuarioBloqueado()) {
+            pararTudo();
+            return;
+        }
         popularSeletor(false);
 
         if (!config.geralAtivo) return;
@@ -998,6 +1061,7 @@
     // UI: INTERRUPTOR GERAL + PAINEL RETRÁTIL + AUTO-SAVE
     // ------------------------------------------------------------------
     function alternarGeral(ativo) {
+        if (typeof window.isUsuarioBloqueado === "function" && window.isUsuarioBloqueado()) return;
         config.geralAtivo = Boolean(ativo);
         salvarConfig();
         const painel = $id("painelAlertas");
@@ -1035,6 +1099,7 @@
     }
 
     function salvarLimites() {
+        if (typeof window.isUsuarioBloqueado === "function" && window.isUsuarioBloqueado()) return;
         const inpMax = $id("inpLimiteMax");
         const inpMin = $id("inpLimiteMin");
         if (!inpMax || !inpMin) return;
@@ -1054,6 +1119,7 @@
     }
 
     function salvarEstimulos() {
+        if (typeof window.isUsuarioBloqueado === "function" && window.isUsuarioBloqueado()) return;
         config.estimulos = {
             visual: Boolean($id("chkEstVisual") && $id("chkEstVisual").checked),
             sonoro: Boolean($id("chkEstSonoro") && $id("chkEstSonoro").checked),
@@ -1121,6 +1187,7 @@
         salvarLimites,
         salvarEstimulos,
         verificarLeituras,
+        pararPorBloqueio: pararTudo,
         silenciar: () => { silenciado = true; sincronizarEstimulos(); },
         fechar: () => { dispensado = true; sincronizarEstimulos(); }
     };

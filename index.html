@@ -766,8 +766,12 @@
             <div class="client-blocked-icon">
                 <i class="fa-solid fa-lock"></i>
             </div>
-            <h2 class="client-blocked-title">Acesso Temporariamente Suspenso</h2>
+            <h2 class="client-blocked-title">Acesso Temporariamente Bloqueado</h2>
             <div id="clientBlockedCeramicaNome" class="client-blocked-subtitle">Cerâmica Cliente</div>
+            <div id="clientBlockedUserBadge" style="display: inline-flex; align-items: center; justify-content: center; gap: 6px; margin: -6px auto 14px; padding: 4px 12px; border-radius: 999px; background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.25); font-size: 11px; color: #cbd5e1; font-weight: 600;">
+                <i class="fa-solid fa-user-lock" style="color: #f43f5e;"></i>
+                <span id="clientBlockedUserText">Sessão ativa • Aguardando liberação</span>
+            </div>
 
             <!-- Caixa de Motivo personalizado digitado pelo Administrador -->
             <div class="client-blocked-reason-box">
@@ -781,12 +785,12 @@
             </div>
 
             <p class="client-blocked-info">
-                Os dados de telemetria e gráficos dos fornos estão temporariamente ocultos. Caso tenha realizado a regularização, clique em verificar ou entre em contato com o suporte da <b>ThermoLink</b>.
+                Você continua logado, porém o acesso ao dashboard, fornos, temperaturas, gráficos, histórico e relatórios está bloqueado até a liberação pela administração da <b>ThermoLink</b>.
             </p>
 
             <button id="btnVerificarDesbloqueio" class="btn-primary" onclick="verificarDesbloqueio()" style="width: 100%; margin-bottom: 10px; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 14px; height: 46px; border-radius: 12px; font-weight: 700;">
                 <i class="fa-solid fa-rotate"></i>
-                <span>Verificar Regularização</span>
+                <span>Verificar Liberação</span>
             </button>
             <button class="btn-logout" onclick="realizarLogout()" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 13px; height: 42px; border-radius: 12px;">
                 <i class="fa-solid fa-arrow-right-from-bracket"></i>
