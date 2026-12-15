@@ -1415,6 +1415,62 @@
     </div>
 </div>
 
+<!-- MODAL: VER & EDITAR USUÁRIO E SENHA DA CERÂMICA -->
+<div id="modalCredenciaisCeramica" class="modal-overlay hidden" onclick="fecharModalAdmin('modalCredenciaisCeramica', event)">
+    <div class="modal-dialog" onclick="event.stopPropagation()">
+        <div class="modal-dialog-header">
+            <h3><i class="fa-solid fa-key" style="color: #38bdf8;"></i> Acesso da Cerâmica (Usuário e Senha)</h3>
+            <button class="btn-close-modal" onclick="fecharModalAdmin('modalCredenciaisCeramica', null)"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+        <form onsubmit="salvarCredenciaisCeramica(event)">
+            <input type="hidden" id="credClienteId">
+            <input type="hidden" id="credIsHashed" value="0">
+
+            <div class="form-group">
+                <label>Cerâmica Selecionada</label>
+                <input type="text" id="credClienteNome" readonly style="background: rgba(255,255,255,0.06); font-weight: 700; color: #ffffff;">
+            </div>
+
+            <div class="form-group">
+                <label>Usuário de Acesso (Login)</label>
+                <input type="text" id="credUsername" placeholder="Ex: ceramica01" required autocomplete="off" style="font-family: 'JetBrains Mono', monospace; font-weight: 600;">
+            </div>
+
+            <div class="form-group">
+                <label>Senha de Acesso</label>
+                <div class="pass-gen-box">
+                    <input type="text" id="credSenha" placeholder="Digite a senha de acesso..." autocomplete="off" style="font-family: 'JetBrains Mono', monospace; font-weight: 700;">
+                    <button type="button" class="btn-gen-code" onclick="toggleVisibilidadeSenhaCred()" title="Mostrar / Ocultar Senha">
+                        <i class="fa-regular fa-eye-slash" id="credEyeIcon"></i>
+                    </button>
+                    <button type="button" class="btn-gen-code" onclick="gerarSenhaAleatoriaCred()" title="Gerar nova senha aleatória">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i> Gerar
+                    </button>
+                </div>
+                <div id="credHashAviso" style="display: none; margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(251, 191, 36, 0.12); border: 1px solid rgba(251, 191, 36, 0.35); color: #fde68a; font-size: 11.5px; line-height: 1.4;">
+                    <i class="fa-solid fa-shield-halved" style="margin-right: 4px;"></i>
+                    A senha atual desta cerâmica está criptografada no banco e não pode ser exibida. Digite uma nova senha acima ou clique em <b>Gerar</b> para substituí-la (ou deixe em branco para manter a atual).
+                </div>
+            </div>
+
+            <div style="margin-top: 6px; margin-bottom: 14px;">
+                <button type="button" id="btnCopiarCredenciais" onclick="copiarCredenciaisCeramica()" style="width: 100%; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35); color: #7dd3fc; border-radius: 8px; padding: 9px 12px; font-size: 12.5px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px;">
+                    <i class="fa-regular fa-copy"></i>
+                    <span>Copiar Usuário e Senha</span>
+                </button>
+            </div>
+
+            <div class="modal-dialog-actions">
+                <button type="button" class="btn-admin-cancel" onclick="fecharModalAdmin('modalCredenciaisCeramica', null)">Cancelar</button>
+                <button type="submit" class="btn-admin-submit" style="background: #0284c7; border-color: #38bdf8;">
+                    <i class="fa-solid fa-floppy-disk"></i>
+                    <span>Salvar Acesso</span>
+                </button>
+            </div>
+        </form>
+    </div>
+</div>
+
 <!-- MODAL 2: FABRICAR DISPOSITIVO & ETIQUETA QR CODE -->
 <div id="modalFabricarDispositivo" class="modal-overlay hidden" onclick="fecharModalAdmin('modalFabricarDispositivo', event)">
     <div class="modal-dialog" onclick="event.stopPropagation()">

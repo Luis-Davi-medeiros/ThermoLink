@@ -980,6 +980,10 @@ function renderTabelaClientes() {
                             <i class="fa-solid fa-eye"></i>
                             <span>Suporte</span>
                         </button>
+                        <button class="btn-tbl-action" onclick="abrirModalCredenciaisCeramica('${c.id}')" title="Ver e editar usuário e senha" style="background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.35); color: #7dd3fc;">
+                            <i class="fa-solid fa-key"></i>
+                            <span>Acesso</span>
+                        </button>
                         <button class="btn-tbl-action btn-block-toggle" onclick="alternarBloqueioCliente('${c.id}')" title="${isBloqueado ? 'Desbloquear Acesso' : 'Bloquear Acesso por Inadimplência'}">
                             <i class="fa-solid ${isBloqueado ? 'fa-lock-open' : 'fa-lock'}"></i>
                             <span>${isBloqueado ? 'Liberar' : 'Bloquear'}</span>
@@ -1204,6 +1208,235 @@ async function desbloquearCliente(clienteId) {
     renderDashboardGeral();
 
     alert(`Acesso da cerâmica "${target.nome}" foi LIBERADO com sucesso!`);
+}
+
+// ==========================================================================
+// 5.1 VER E EDITAR USUÁRIO E SENHA DA CERÂMICA
+// ==========================================================================
+
+function isSenhaBcryptHash(s) {
+    if (!s || typeof s !== "string") return false;
+    return s.startsWith("$2a$") || s.startsWith("$2b$") || s.startsWith("$2y$");
+}
+
+async function abrirModalCredenciaisCeramica(clienteId) {
+    const clients = getClients();
+    const target = clients.find(c => c.id === clienteId);
+    if (!target) return;
+
+    $("credClienteId").value = clienteId;
+    $("credClienteNome").value = target.nome || "";
+    $("credUsername").value = target.username || "";
+
+    let senhaAtual = target.senha || "";
+
+    // Busca os dados mais recentes direto no Supabase para garantir fidelidade
+    try {
+        const { data, error } = await sb
+            .from("ceramicas")
+            .select("id, nome, username, senha")
+            .eq("id", clienteId)
+            .maybeSingle();
+
+        if (!error && data) {
+            if (data.nome) $("credClienteNome").value = data.nome;
+            if (data.username !== undefined && data.username !== null) {
+                $("credUsername").value = data.username;
+                target.username = data.username;
+            }
+            if (data.senha !== undefined && data.senha !== null) {
+                senhaAtual = data.senha;
+                target.senha = data.senha;
+            }
+        }
+    } catch (e) {
+        console.warn("[Credenciais] Usando cache local:", e);
+    }
+
+    const senhaInput = $("credSenha");
+    const avisoHash = $("credHashAviso");
+    const isHashed = isSenhaBcryptHash(senhaAtual);
+
+    $("credIsHashed").value = isHashed ? "1" : "0";
+    if (senhaInput) {
+        senhaInput.type = "text";
+        senhaInput.value = isHashed ? "" : senhaAtual;
+        senhaInput.placeholder = isHashed
+            ? "Digite uma nova senha (ou deixe vazio para manter)"
+            : "Digite a senha de acesso...";
+        senhaInput.required = !isHashed;
+    }
+    if ($("credEyeIcon")) $("credEyeIcon").className = "fa-regular fa-eye-slash";
+    if (avisoHash) avisoHash.style.display = isHashed ? "block" : "none";
+
+    $("modalCredenciaisCeramica").classList.remove("hidden");
+}
+
+function toggleVisibilidadeSenhaCred() {
+    const inp = $("credSenha");
+    const icon = $("credEyeIcon");
+    if (!inp) return;
+    if (inp.type === "password") {
+        inp.type = "text";
+        if (icon) icon.className = "fa-regular fa-eye-slash";
+    } else {
+        inp.type = "password";
+        if (icon) icon.className = "fa-regular fa-eye";
+    }
+}
+
+function gerarSenhaAleatoriaCred() {
+    const num = Math.floor(1000 + Math.random() * 9000);
+    const inp = $("credSenha");
+    if (inp) {
+        inp.type = "text";
+        inp.value = `cer${num}`;
+        if ($("credEyeIcon")) $("credEyeIcon").className = "fa-regular fa-eye-slash";
+    }
+}
+
+function copiarCredenciaisCeramica() {
+    const nome = $("credClienteNome")?.value || "Cerâmica";
+    const user = $("credUsername")?.value?.trim() || "";
+    const pass = $("credSenha")?.value?.trim() || "";
+
+    if (!user) {
+        alert("Informe o usuário antes de copiar.");
+        return;
+    }
+
+    const texto = pass
+        ? `Acesso ThermoLink - ${nome}\nUsuário: ${user}\nSenha: ${pass}`
+        : `Acesso ThermoLink - ${nome}\nUsuário: ${user}\nSenha: (definida anteriormente — digite uma nova se desejar alterar)`;
+
+    const btn = $("btnCopiarCredenciais");
+    const feedback = () => {
+        if (!btn) return;
+        const orig = btn.innerHTML;
+        btn.innerHTML = `<i class="fa-solid fa-check"></i> <span>Copiado!</span>`;
+        setTimeout(() => { btn.innerHTML = orig; }, 1600);
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(texto).then(feedback).catch(() => {
+            copiarFallbackTexto(texto);
+            feedback();
+        });
+    } else {
+        copiarFallbackTexto(texto);
+        feedback();
+    }
+}
+
+async function salvarCredenciaisCeramica(e) {
+    e.preventDefault();
+    const clienteId = $("credClienteId").value;
+    const novoUser = ($("credUsername").value || "").trim().toLowerCase();
+    const novaSenha = ($("credSenha").value || "").trim();
+    const isHashed = $("credIsHashed").value === "1";
+
+    if (!novoUser) {
+        alert("Informe um nome de usuário válido.");
+        return;
+    }
+    if (!novaSenha && !isHashed) {
+        alert("Informe uma senha válida para a cerâmica.");
+        return;
+    }
+
+    const clients = getClients();
+    const target = clients.find(c => c.id === clienteId);
+    if (!target) return;
+
+    // Verifica se outro cliente já utiliza o mesmo username
+    const duplicado = clients.find(c =>
+        c.id !== clienteId &&
+        c.username &&
+        c.username.toLowerCase() === novoUser
+    );
+    if (duplicado) {
+        alert(`O usuário "${novoUser}" já está sendo utilizado por "${duplicado.nome}". Escolha outro nome de usuário.`);
+        return;
+    }
+
+    const submitBtn = e.target?.querySelector('button[type="submit"]');
+    const oldHtml = submitBtn ? submitBtn.innerHTML : "";
+    if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Salvando...</span>`;
+    }
+
+    const oldUsername = target.username;
+
+    try {
+        const updatePayload = {
+            username: novoUser,
+            updated_at: new Date().toISOString()
+        };
+        if (novaSenha) {
+            updatePayload.senha = novaSenha;
+        }
+
+        const { data, error } = await sb
+            .from("ceramicas")
+            .update(updatePayload)
+            .eq("id", clienteId)
+            .select("id, username, senha");
+
+        if (error) {
+            if (String(error.code || "") === "23505") {
+                alert(`O usuário "${novoUser}" já existe no banco de dados. Escolha outro nome de usuário.`);
+                return;
+            }
+            alert(`Erro ao salvar usuário e senha no Supabase:\n${error.message || error}`);
+            return;
+        }
+
+        if (!Array.isArray(data) || data.length === 0) {
+            fecharModalAdmin("modalCredenciaisCeramica", null);
+            exigirReloginAdmin("Não foi possível salvar o acesso (0 linhas atualizadas). Sua sessão Master Admin precisa ser renovada — faça login novamente.");
+            return;
+        }
+
+        // Atualiza estado local
+        target.username = novoUser;
+        if (novaSenha) target.senha = novaSenha;
+        saveClients(clients);
+
+        // Sincroniza também lista local de usuários (thermolink_users)
+        try {
+            const users = JSON.parse(localStorage.getItem("thermolink_users") || "[]");
+            const idxU = users.findIndex(u =>
+                (u.ceramicaId && u.ceramicaId === clienteId) ||
+                (oldUsername && u.username && u.username.toLowerCase() === oldUsername.toLowerCase())
+            );
+            if (idxU >= 0) {
+                users[idxU].username = novoUser;
+                if (novaSenha) users[idxU].password = novaSenha;
+                users[idxU].ceramicaId = clienteId;
+            } else if (novaSenha) {
+                users.push({
+                    username: novoUser,
+                    password: novaSenha,
+                    name: target.nome,
+                    role: "client",
+                    ceramicaId: clienteId
+                });
+            }
+            localStorage.setItem("thermolink_users", JSON.stringify(users));
+        } catch (errLs) {}
+
+        fecharModalAdmin("modalCredenciaisCeramica", null);
+        renderTabelaClientes();
+
+        const msgSenha = novaSenha ? `\nSenha: ${novaSenha}` : `\nSenha: (mantida sem alteração)`;
+        alert(`Acesso da cerâmica "${target.nome}" atualizado com sucesso!\n\nUsuário: ${novoUser}${msgSenha}`);
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = oldHtml;
+        }
+    }
 }
 
 async function excluirCeramica(clienteId) {
